@@ -12,6 +12,6 @@
 	"unbound": {
 		"min": "1.0.0"
 	},
-	"main": "index.tsx",
-	"url": "https://itzprovenom.github.io/unbound-quest-completer/dist/bundle.js"
+	"main": "index.js",
+	"url": "https://raw.githubusercontent.com/ITZprovenom/unbound-quest-completer/main/dist/bundle.js"
 }
