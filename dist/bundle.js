@@ -4,21 +4,84 @@ var api = require('@unbound-app/api');
 
 let isRunning = false;
 let questInterval = null;
+let lastError = null;
+function safeLog(msg) {
+    try {
+        api.logger.log('[QuestCompleter] ' + msg);
+    }
+    catch { }
+}
+function safeWarn(msg) {
+    try {
+        api.logger.warn('[QuestCompleter] ' + msg);
+    }
+    catch { }
+}
+function safeError(msg, err) {
+    try {
+        api.logger.error('[QuestCompleter] ' + msg, err);
+    }
+    catch { }
+    lastError = msg;
+}
 function start() {
-    if (isRunning)
-        return;
-    isRunning = true;
-    api.logger.log('[QuestCompleter] ===== STARTING QUEST COMPLETER =====');
-    api.logger.log(`[QuestCompleter] Settings: autoStart=${__settings?.autoStart} autoComplete=${__settings?.autoComplete} autoClaim=${__settings?.autoClaim} debug=${__settings?.debug}`);
-    // List all loaded modules to find quest-related ones
-    api.logger.log('[QuestCompleter] Scanning loaded modules for quest patterns...');
-    // Try multiple quest module name patterns
-    const questModulePatterns = [
+    try {
+        if (isRunning)
+            return;
+        isRunning = true;
+        safeLog('===== STARTING QUEST COMPLETER v1.0.1 =====');
+        const s = __settings || {};
+        safeLog(`Settings: autoStart=${s.autoStart} autoComplete=${s.autoComplete} autoClaim=${s.autoClaim} debug=${s.debug}`);
+        // Register module loaders
+        registerModuleLoaders();
+        // Start loop
+        startQuestLoop();
+        // Immediate attempt
+        setTimeout(() => {
+            try {
+                processQuests();
+            }
+            catch (e) {
+                safeError('Initial processQuests failed', e);
+            }
+        }, 3000);
+        safeLog('Startup complete');
+    }
+    catch (e) {
+        isRunning = false;
+        safeError('start() threw:', e);
+        throw e;
+    }
+}
+function stop() {
+    try {
+        isRunning = false;
+        if (questInterval) {
+            clearInterval(questInterval);
+            questInterval = null;
+        }
+        api.patcher.unpatchAll();
+        safeLog('Stopped');
+    }
+    catch (e) {
+        safeError('stop() threw:', e);
+    }
+}
+function selfTest() {
+    const s = __settings || {};
+    return {
+        running: isRunning,
+        lastError,
+        debug: s.debug,
+        hasSettings: !!__settings,
+    };
+}
+function registerModuleLoaders() {
+    const patterns = [
         { name: 'quests/enrollQuest', props: ['quests', 'enrollQuest'] },
         { name: 'fetchQuests/getQuests', props: ['fetchQuests', 'getQuests'] },
         { name: 'reportQuestProgress/sendQuestHeartbeat', props: ['reportQuestProgress', 'sendQuestHeartbeat'] },
         { name: 'claimQuestReward/completeQuest', props: ['claimQuestReward', 'completeQuest'] },
-        { name: 'QuestStore/questStore', props: ['QuestStore', 'questStore'] },
         { name: 'enrollInQuest', props: ['enrollInQuest'] },
         { name: 'completeQuestTask', props: ['completeQuestTask'] },
         { name: 'reportVideoProgress', props: ['reportVideoProgress'] },
@@ -27,226 +90,184 @@ function start() {
         { name: 'Quests', props: ['Quests'] },
         { name: 'Quest', props: ['Quest'] },
     ];
-    for (const pattern of questModulePatterns) {
-        api.metro.onModuleLoaded(api.metro.filters.byProps(...pattern.props), (module) => {
-            api.logger.log(`[QuestCompleter] FOUND module '${pattern.name}':`, Object.keys(module || {}).slice(0, 30));
-            patchQuestModule(module, pattern.name);
-        }, { onMissing: () => api.logger.log(`[QuestCompleter] Module '${pattern.name}' not found yet`) });
+    for (const p of patterns) {
+        try {
+            api.metro.onModuleLoaded(api.metro.filters.byProps(...p.props), (module) => {
+                try {
+                    safeLog(`FOUND module '${p.name}': ${Object.keys(module || {}).slice(0, 20).join(', ')}`);
+                    patchQuestModule(module, p.name);
+                }
+                catch (e) {
+                    safeError(`Patch failed for ${p.name}`, e);
+                }
+            }, { onMissing: () => safeWarn(`Module '${p.name}' not found`) });
+        }
+        catch (e) {
+            safeError(`Register failed for ${p.name}`, e);
+        }
     }
-    // Also try finding by specific known Discord mobile quest module names
-    const mobileQuestNames = [
-        'Quests',
-        'QuestManager',
-        'QuestStore',
-        'questTrackers',
-        'QuestTracker',
-        'DiscordQuests',
-        'activityQuests',
-    ];
-    for (const name of mobileQuestNames) {
+    // Try direct findByProps
+    const mobileNames = ['Quests', 'QuestManager', 'QuestStore', 'questTrackers', 'QuestTracker', 'DiscordQuests', 'activityQuests'];
+    for (const name of mobileNames) {
         try {
             const mod = api.metro.findByProps(name);
             if (mod) {
-                api.logger.log(`[QuestCompleter] findByProps('${name}') FOUND:`, Object.keys(mod).slice(0, 30));
+                safeLog(`findByProps('${name}') FOUND: ${Object.keys(mod).slice(0, 20).join(', ')}`);
+                patchQuestModule(mod, name);
             }
         }
-        catch (e) {
-            // Not found
-        }
+        catch { /* not found */ }
     }
-    // Log all modules that contain 'quest' in their name
-    api.logger.log('[QuestCompleter] Checking all loaded modules for quest-related names...');
-    // metro doesn't expose a full module list easily, so we rely on onModuleLoaded callbacks
-    // Start background quest processing loop
-    startQuestLoop();
-    // Try immediate quest fetch and complete after 5 seconds
-    setTimeout(() => {
-        api.logger.log('[QuestCompleter] Running initial processQuests...');
-        processQuests();
-    }, 5000);
-    api.logger.log('[QuestCompleter] Startup complete');
-}
-function stop() {
-    isRunning = false;
-    if (questInterval) {
-        clearInterval(questInterval);
-        questInterval = null;
-    }
-    api.patcher.unpatchAll();
-    api.logger.log('[QuestCompleter] Stopped quest completer');
 }
 function startQuestLoop() {
-    if (!__settings?.autoStart && !__settings?.autoComplete) {
-        api.logger.log('[QuestCompleter] Loop not started: autoStart and autoComplete both false');
-        return;
-    }
-    questInterval = setInterval(() => {
-        if (!isRunning)
-            return;
-        api.logger.log('[QuestCompleter] Loop tick: processQuests');
-        processQuests();
-    }, __settings?.debug ? 30000 : 300000); // 30s debug, 5min normal
-    api.logger.log('[QuestCompleter] Quest loop started (interval: ' + (__settings?.debug ? '30s' : '5min') + ')');
-}
-async function processQuests() {
     try {
-        api.logger.log('[QuestCompleter] processQuests() called');
-        // Method 1: Try flux store
-        try {
-            const questStore = api.flux.getStore('Quest') || api.flux.getStore('Quests');
-            if (questStore) {
-                api.logger.log('[QuestCompleter] Found quest store:', Object.keys(questStore).slice(0, 30));
-                const quests = questStore.getQuests?.() ?? questStore.quests ?? new Map();
-                api.logger.log(`[QuestCompleter] Quest store has ${quests.size ?? '?'} quests`);
-                for (const [questId, quest] of quests) {
-                    api.logger.log(`[QuestCompleter] Found quest: ${questId}`, quest);
-                    await handleQuest(questId, quest);
-                }
-            }
-            else {
-                api.logger.log('[QuestCompleter] No quest store found via flux');
-            }
+        const s = __settings || {};
+        if (!s.autoStart && !s.autoComplete) {
+            safeLog('Loop not started: autoStart and autoComplete both false');
+            return;
         }
-        catch (e) {
-            api.logger.log('[QuestCompleter] Flux store error:', e);
-        }
-        // Method 2: Try direct REST API
-        try {
-            api.logger.log('[QuestCompleter] Trying REST API /quests...');
-            const quests = await api.RestAPI.get({ url: '/quests' });
-            api.logger.log('[QuestCompleter] REST /quests result:', quests);
-            if (quests && Array.isArray(quests)) {
-                for (const quest of quests) {
-                    await handleQuest(quest.id, quest);
-                }
-            }
-        }
-        catch (e) {
-            api.logger.log('[QuestCompleter] REST /quests failed:', e);
-        }
-        // Method 3: Try alternative REST endpoints
-        const altEndpoints = [
-            '/quests/active',
-            '/quests/user',
-            '/user/quests',
-            '/quests/available',
-        ];
-        for (const endpoint of altEndpoints) {
+        questInterval = setInterval(() => {
+            if (!isRunning)
+                return;
             try {
-                api.logger.log(`[QuestCompleter] Trying REST API ${endpoint}...`);
-                const result = await api.RestAPI.get({ url: endpoint });
-                api.logger.log(`[QuestCompleter] REST ${endpoint} result:`, result);
+                processQuests();
             }
             catch (e) {
-                api.logger.log(`[QuestCompleter] REST ${endpoint} failed:`, e);
+                safeError('Loop processQuests failed', e);
+            }
+        }, s.debug ? 30000 : 300000);
+        safeLog(`Quest loop started (interval: ${s.debug ? '30s' : '5min'})`);
+    }
+    catch (e) {
+        safeError('startQuestLoop threw:', e);
+    }
+}
+async function processQuests() {
+    safeLog('processQuests() called');
+    // Method 1: flux store
+    try {
+        const questStore = api.flux.getStore('Quest') || api.flux.getStore('Quests');
+        if (questStore) {
+            safeLog(`Found quest store: ${Object.keys(questStore).slice(0, 20).join(', ')}`);
+            const quests = questStore.getQuests?.() ?? questStore.quests ?? new Map();
+            safeLog(`Quest store has ${quests.size ?? '?'} quests`);
+            for (const [questId, quest] of quests) {
+                try {
+                    await handleQuest(questId, quest);
+                }
+                catch (e) {
+                    safeError(`Handle quest ${questId}`, e);
+                }
             }
         }
+        else {
+            safeLog('No quest store via flux');
+        }
     }
-    catch (err) {
-        api.logger.error('[QuestCompleter] Process quests error:', err);
+    catch (e) {
+        safeError('Flux store error', e);
+    }
+    // Method 2: REST API
+    const endpoints = ['/quests', '/quests/active', '/quests/user', '/user/quests', '/quests/available'];
+    for (const ep of endpoints) {
+        try {
+            safeLog(`REST GET ${ep}`);
+            const result = await api.RestAPI.get({ url: ep });
+            safeLog(`REST ${ep}: ${JSON.stringify(result)?.slice(0, 300) ?? 'empty'}`);
+            if (result && Array.isArray(result)) {
+                for (const q of result) {
+                    try {
+                        await handleQuest(q.id, q);
+                    }
+                    catch (e) {
+                        safeError(`Handle quest ${q.id}`, e);
+                    }
+                }
+            }
+        }
+        catch (e) {
+            safeLog(`REST ${ep} failed: ${e}`);
+        }
     }
 }
 async function handleQuest(questId, quest) {
-    try {
-        if (!quest) {
-            api.logger.log(`[QuestCompleter] handleQuest: quest is null for ${questId}`);
-            return;
-        }
-        api.logger.log(`[QuestCompleter] Handling quest ${questId}:`, JSON.stringify(quest).slice(0, 500));
-        // Check if already completed or claimed
-        if (quest.completedAt) {
-            api.logger.log(`[QuestCompleter] Quest ${questId} already completed at ${quest.completedAt}`);
-            if (__settings?.autoClaim && !quest.claimedAt) {
-                await claimQuestReward(questId);
-            }
-            return;
-        }
-        if (quest.claimedAt) {
-            api.logger.log(`[QuestCompleter] Quest ${questId} already claimed`);
-            return;
-        }
-        // Check if enrolled
-        if (!quest.enrolledAt && !quest.isEnrolling) {
-            api.logger.log(`[QuestCompleter] Quest ${questId} not enrolled, attempting enrollment...`);
-            await enrollQuest(questId, quest);
-        }
-        else {
-            api.logger.log(`[QuestCompleter] Quest ${questId} already enrolled`);
-        }
-        // Try to complete tasks
-        await completeQuestTasks(questId, quest);
-        // Try to claim rewards
-        if (__settings?.autoClaim && quest.completedAt && !quest.claimedAt) {
+    if (!quest) {
+        safeLog(`handleQuest: null quest for ${questId}`);
+        return;
+    }
+    safeLog(`Handling quest ${questId}: ${JSON.stringify(quest)?.slice(0, 400)}`);
+    if (quest.completedAt) {
+        safeLog(`Quest ${questId} already completed`);
+        if ((__settings || {}).autoClaim && !quest.claimedAt) {
             await claimQuestReward(questId);
         }
+        return;
     }
-    catch (err) {
-        api.logger.error(`[QuestCompleter] Handle quest ${questId} error:`, err);
+    if (quest.claimedAt) {
+        safeLog(`Quest ${questId} already claimed`);
+        return;
+    }
+    if (!quest.enrolledAt && !quest.isEnrolling) {
+        safeLog(`Quest ${questId} not enrolled, enrolling...`);
+        await enrollQuest(questId);
+    }
+    else {
+        safeLog(`Quest ${questId} already enrolled`);
+    }
+    await completeQuestTasks(questId, quest);
+    if ((__settings || {}).autoClaim && quest.completedAt && !quest.claimedAt) {
+        await claimQuestReward(questId);
     }
 }
 async function enrollQuest(questId, quest) {
     try {
-        api.logger.log(`[QuestCompleter] Enrolling in quest ${questId}...`);
-        // Try module-based enrollment
-        const enrollModule = api.metro.findByProps('enrollQuest', 'enrollInQuest');
-        if (enrollModule) {
-            api.logger.log(`[QuestCompleter] Found enroll module:`, Object.keys(enrollModule));
-            if (enrollModule.enrollQuest) {
-                await enrollModule.enrollQuest(questId);
-                api.logger.log(`[QuestCompleter] Enrolled in quest ${questId} via enrollQuest`);
+        safeLog(`Enrolling in quest ${questId}...`);
+        const mod = api.metro.findByProps('enrollQuest', 'enrollInQuest');
+        if (mod) {
+            safeLog(`Found enroll module: ${Object.keys(mod).join(', ')}`);
+            if (mod.enrollQuest) {
+                await mod.enrollQuest(questId);
+                safeLog(`Enrolled via enrollQuest`);
                 return;
             }
-            if (enrollModule.enrollInQuest) {
-                await enrollModule.enrollInQuest(questId);
-                api.logger.log(`[QuestCompleter] Enrolled in quest ${questId} via enrollInQuest`);
+            if (mod.enrollInQuest) {
+                await mod.enrollInQuest(questId);
+                safeLog(`Enrolled via enrollInQuest`);
                 return;
             }
         }
-        // Try REST API enrollment
-        const enrollEndpoints = [
-            `/quests/${questId}/enroll`,
-            `/quests/${questId}/join`,
-            `/quests/enroll/${questId}`,
-        ];
-        for (const endpoint of enrollEndpoints) {
+        const eps = [`/quests/${questId}/enroll`, `/quests/${questId}/join`, `/quests/enroll/${questId}`];
+        for (const ep of eps) {
             try {
-                api.logger.log(`[QuestCompleter] Trying REST POST ${endpoint}...`);
-                await api.RestAPI.post({ url: endpoint });
-                api.logger.log(`[QuestCompleter] Enrolled in quest ${questId} via REST ${endpoint}`);
+                await api.RestAPI.post({ url: ep });
+                safeLog(`Enrolled via REST ${ep}`);
                 return;
             }
-            catch (e) {
-                api.logger.log(`[QuestCompleter] REST POST ${endpoint} failed:`, e);
-            }
+            catch { /* try next */ }
         }
-        api.logger.log(`[QuestCompleter] Could not enroll in quest ${questId} - no working method found`);
+        safeLog(`Could not enroll in quest ${questId}`);
     }
-    catch (err) {
-        api.logger.error(`[QuestCompleter] Enroll quest ${questId} error:`, err);
+    catch (e) {
+        safeError(`Enroll ${questId}`, e);
     }
 }
 async function completeQuestTasks(questId, quest) {
     try {
-        api.logger.log(`[QuestCompleter] Completing tasks for quest ${questId}`);
+        safeLog(`Completing tasks for quest ${questId}`);
         const tasks = quest.config?.taskConfigV2 ?? quest.config?.taskConfig ?? quest.tasks;
         if (!tasks) {
-            api.logger.log(`[QuestCompleter] No task config found for quest ${questId}`);
-            api.logger.log(`[QuestCompleter] Quest keys:`, Object.keys(quest));
+            safeLog(`No task config for quest ${questId}. Keys: ${Object.keys(quest).join(', ')}`);
             return;
         }
-        api.logger.log(`[QuestCompleter] Tasks for ${questId}:`, JSON.stringify(tasks).slice(0, 500));
-        const taskTypes = Object.keys(tasks);
-        for (const taskType of taskTypes) {
-            if (__settings?.skipVideoQuests && (taskType === 'WATCH_VIDEO' || taskType === 'WATCH_VIDEO_ON_MOBILE')) {
-                api.logger.log(`[QuestCompleter] Skipping video task ${taskType}`);
+        safeLog(`Tasks: ${JSON.stringify(tasks).slice(0, 400)}`);
+        for (const taskType of Object.keys(tasks)) {
+            const s = __settings || {};
+            if (s.skipVideoQuests && (taskType === 'WATCH_VIDEO' || taskType === 'WATCH_VIDEO_ON_MOBILE'))
                 continue;
-            }
-            if (__settings?.skipActivityQuests && taskType === 'PLAY_ACTIVITY') {
-                api.logger.log(`[QuestCompleter] Skipping activity task ${taskType}`);
+            if (s.skipActivityQuests && taskType === 'PLAY_ACTIVITY')
                 continue;
-            }
             const task = tasks[taskType];
-            api.logger.log(`[QuestCompleter] Processing task ${taskType}:`, task);
+            safeLog(`Task ${taskType}: ${JSON.stringify(task).slice(0, 200)}`);
             switch (taskType) {
                 case 'WATCH_VIDEO':
                 case 'WATCH_VIDEO_ON_MOBILE':
@@ -266,307 +287,292 @@ async function completeQuestTasks(questId, quest) {
                     break;
                 case 'ACHIEVEMENT_IN_ACTIVITY':
                 case 'ACHIEVEMENT_IN_GAME':
-                    api.logger.log(`[QuestCompleter] Skipping achievement task ${taskType} (server-side)`);
+                    safeLog(`Skipping achievement ${taskType}`);
                     break;
                 default:
-                    api.logger.log(`[QuestCompleter] Unknown task type ${taskType}, trying generic completion...`);
                     await completeGenericQuestTask(questId, taskType, task);
                     break;
             }
         }
     }
-    catch (err) {
-        api.logger.error(`[QuestCompleter] Complete tasks for ${questId} error:`, err);
+    catch (e) {
+        safeError(`Complete tasks ${questId}`, e);
     }
 }
 async function completeGenericQuestTask(questId, taskType, task) {
-    // Try any available completion method
     try {
-        const completeModule = api.metro.findByProps('completeQuestTask', 'completeTask');
-        if (completeModule) {
-            if (completeModule.completeQuestTask) {
-                await completeModule.completeQuestTask(questId, taskType);
-                api.logger.log(`[QuestCompleter] Generic completion for ${questId} task ${taskType}`);
+        const mod = api.metro.findByProps('completeQuestTask', 'completeTask');
+        if (mod) {
+            if (mod.completeQuestTask) {
+                await mod.completeQuestTask(questId, taskType);
+                safeLog(`Generic completion ${taskType}`);
                 return;
             }
-            if (completeModule.completeTask) {
-                await completeModule.completeTask(questId, taskType);
-                api.logger.log(`[QuestCompleter] Generic completion for ${questId} task ${taskType}`);
+            if (mod.completeTask) {
+                await mod.completeTask(questId, taskType);
+                safeLog(`Generic completion ${taskType}`);
                 return;
             }
         }
     }
     catch (e) {
-        api.logger.log(`[QuestCompleter] Generic completion failed for ${questId}:`, e);
+        safeLog(`Generic completion failed: ${e}`);
     }
 }
 async function completeVideoQuest(questId, task) {
     try {
-        api.logger.log(`[QuestCompleter] Completing video quest ${questId}, target:`, task?.target);
-        const videoModule = api.metro.findByProps('reportVideoProgress', 'reportQuestVideoProgress', 'watchVideo');
-        if (videoModule) {
-            api.logger.log(`[QuestCompleter] Found video module:`, Object.keys(videoModule));
-            if (videoModule.reportVideoProgress) {
-                await videoModule.reportVideoProgress(questId, task?.target ?? 1);
-                api.logger.log(`[QuestCompleter] Reported video progress for ${questId}`);
+        safeLog(`Video quest ${questId}, target: ${task?.target}`);
+        const mod = api.metro.findByProps('reportVideoProgress', 'reportQuestVideoProgress', 'watchVideo');
+        if (mod) {
+            safeLog(`Video module: ${Object.keys(mod).join(', ')}`);
+            if (mod.reportVideoProgress) {
+                await mod.reportVideoProgress(questId, task?.target ?? 1);
+                safeLog(`Reported video progress`);
                 return;
             }
-            if (videoModule.reportQuestVideoProgress) {
-                await videoModule.reportQuestVideoProgress(questId, task?.target ?? 1);
-                api.logger.log(`[QuestCompleter] Reported video progress for ${questId}`);
+            if (mod.reportQuestVideoProgress) {
+                await mod.reportQuestVideoProgress(questId, task?.target ?? 1);
+                safeLog(`Reported video progress`);
                 return;
             }
-            if (videoModule.watchVideo) {
-                await videoModule.watchVideo(questId);
-                api.logger.log(`[QuestCompleter] Watched video for ${questId}`);
+            if (mod.watchVideo) {
+                await mod.watchVideo(questId);
+                safeLog(`Watched video`);
                 return;
             }
         }
-        const videoEndpoints = [
-            `/quests/${questId}/video-progress`,
-            `/quests/${questId}/watch-video`,
-            `/quests/${questId}/video`,
-        ];
-        for (const endpoint of videoEndpoints) {
+        const eps = [`/quests/${questId}/video-progress`, `/quests/${questId}/watch-video`, `/quests/${questId}/video`];
+        for (const ep of eps) {
             try {
-                api.logger.log(`[QuestCompleter] Trying REST POST ${endpoint}...`);
-                await api.RestAPI.post({ url: endpoint, body: { progress: task?.target ?? 1, completed: true } });
-                api.logger.log(`[QuestCompleter] Video progress reported via REST ${endpoint}`);
+                await api.RestAPI.post({ url: ep, body: { progress: task?.target ?? 1, completed: true } });
+                safeLog(`Video via REST ${ep}`);
                 return;
             }
-            catch (e) {
-                api.logger.log(`[QuestCompleter] REST POST ${endpoint} failed:`, e);
-            }
+            catch { /* try next */ }
         }
     }
-    catch (err) {
-        api.logger.error(`[QuestCompleter] Video quest ${questId} error:`, err);
+    catch (e) {
+        safeError(`Video quest ${questId}`, e);
     }
 }
 async function completeActivityQuest(questId, task) {
     try {
-        api.logger.log(`[QuestCompleter] Completing activity quest ${questId}`);
-        const heartbeatModule = api.metro.findByProps('sendHeartbeat', 'sendQuestHeartbeat', 'reportActivityProgress');
-        if (heartbeatModule) {
-            api.logger.log(`[QuestCompleter] Found heartbeat module:`, Object.keys(heartbeatModule));
-            if (heartbeatModule.sendHeartbeat) {
-                await heartbeatModule.sendHeartbeat({ questId, terminal: true });
-                api.logger.log(`[QuestCompleter] Sent heartbeat for ${questId}`);
+        safeLog(`Activity quest ${questId}`);
+        const mod = api.metro.findByProps('sendHeartbeat', 'sendQuestHeartbeat', 'reportActivityProgress');
+        if (mod) {
+            safeLog(`Heartbeat module: ${Object.keys(mod).join(', ')}`);
+            if (mod.sendHeartbeat) {
+                await mod.sendHeartbeat({ questId, terminal: true });
+                safeLog(`Sent heartbeat`);
                 return;
             }
-            if (heartbeatModule.sendQuestHeartbeat) {
-                await heartbeatModule.sendQuestHeartbeat(questId);
-                api.logger.log(`[QuestCompleter] Sent quest heartbeat for ${questId}`);
+            if (mod.sendQuestHeartbeat) {
+                await mod.sendQuestHeartbeat(questId);
+                safeLog(`Sent quest heartbeat`);
                 return;
             }
-            if (heartbeatModule.reportActivityProgress) {
-                await heartbeatModule.reportActivityProgress(questId, task?.target ?? 1);
-                api.logger.log(`[QuestCompleter] Reported activity progress for ${questId}`);
+            if (mod.reportActivityProgress) {
+                await mod.reportActivityProgress(questId, task?.target ?? 1);
+                safeLog(`Reported activity progress`);
                 return;
             }
         }
-        const activityEndpoints = [
-            `/quests/${questId}/heartbeat`,
-            `/quests/${questId}/activity`,
-            `/quests/${questId}/activity-progress`,
-        ];
-        for (const endpoint of activityEndpoints) {
+        const eps = [`/quests/${questId}/heartbeat`, `/quests/${questId}/activity`, `/quests/${questId}/activity-progress`];
+        for (const ep of eps) {
             try {
-                api.logger.log(`[QuestCompleter] Trying REST POST ${endpoint}...`);
-                await api.RestAPI.post({ url: endpoint, body: { questId, terminal: true } });
-                api.logger.log(`[QuestCompleter] Activity progress reported via REST ${endpoint}`);
+                await api.RestAPI.post({ url: ep, body: { questId, terminal: true } });
+                safeLog(`Activity via REST ${ep}`);
                 return;
             }
-            catch (e) {
-                api.logger.log(`[QuestCompleter] REST POST ${endpoint} failed:`, e);
-            }
+            catch { /* try next */ }
         }
     }
-    catch (err) {
-        api.logger.error(`[QuestCompleter] Activity quest ${questId} error:`, err);
+    catch (e) {
+        safeError(`Activity quest ${questId}`, e);
     }
 }
 async function completeConsoleQuest(questId, task) {
     try {
-        api.logger.log(`[QuestCompleter] Console quest ${questId} - may require linked account`);
-        const consoleModule = api.metro.findByProps('sendConsoleHeartbeat', 'completeConsoleQuest');
-        if (consoleModule) {
-            if (consoleModule.sendConsoleHeartbeat) {
-                await consoleModule.sendConsoleHeartbeat({ questId, terminal: true });
-                api.logger.log(`[QuestCompleter] Sent console heartbeat for ${questId}`);
+        safeLog(`Console quest ${questId}`);
+        const mod = api.metro.findByProps('sendConsoleHeartbeat', 'completeConsoleQuest');
+        if (mod) {
+            if (mod.sendConsoleHeartbeat) {
+                await mod.sendConsoleHeartbeat({ questId, terminal: true });
+                safeLog(`Console heartbeat`);
                 return;
             }
-            if (consoleModule.completeConsoleQuest) {
-                await consoleModule.completeConsoleQuest(questId);
-                api.logger.log(`[QuestCompleter] Completed console quest ${questId}`);
+            if (mod.completeConsoleQuest) {
+                await mod.completeConsoleQuest(questId);
+                safeLog(`Completed console quest`);
                 return;
             }
         }
-        const consoleEndpoints = [
-            `/quests/${questId}/console-heartbeat`,
-            `/quests/${questId}/console`,
-        ];
-        for (const endpoint of consoleEndpoints) {
+        const eps = [`/quests/${questId}/console-heartbeat`, `/quests/${questId}/console`];
+        for (const ep of eps) {
             try {
-                api.logger.log(`[QuestCompleter] Trying REST POST ${endpoint}...`);
-                await api.RestAPI.post({ url: endpoint, body: { questId, terminal: true } });
-                api.logger.log(`[QuestCompleter] Console heartbeat via REST ${endpoint}`);
+                await api.RestAPI.post({ url: ep, body: { questId, terminal: true } });
+                safeLog(`Console via REST ${ep}`);
                 return;
             }
-            catch (e) {
-                api.logger.log(`[QuestCompleter] REST POST ${endpoint} failed:`, e);
-            }
+            catch { /* try next */ }
         }
     }
-    catch (err) {
-        api.logger.error(`[QuestCompleter] Console quest ${questId} error:`, err);
+    catch (e) {
+        safeError(`Console quest ${questId}`, e);
     }
 }
 async function completeStreamQuest(questId, task) {
     try {
-        api.logger.log(`[QuestCompleter] Stream quest ${questId} - requires active stream`);
-        const streamModule = api.metro.findByProps('sendStreamHeartbeat', 'completeStreamQuest');
-        if (streamModule) {
-            if (streamModule.sendStreamHeartbeat) {
-                await streamModule.sendStreamHeartbeat({ questId, terminal: true });
-                api.logger.log(`[QuestCompleter] Sent stream heartbeat for ${questId}`);
+        safeLog(`Stream quest ${questId}`);
+        const mod = api.metro.findByProps('sendStreamHeartbeat', 'completeStreamQuest');
+        if (mod) {
+            if (mod.sendStreamHeartbeat) {
+                await mod.sendStreamHeartbeat({ questId, terminal: true });
+                safeLog(`Stream heartbeat`);
                 return;
             }
-            if (streamModule.completeStreamQuest) {
-                await streamModule.completeStreamQuest(questId);
-                api.logger.log(`[QuestCompleter] Completed stream quest ${questId}`);
+            if (mod.completeStreamQuest) {
+                await mod.completeStreamQuest(questId);
+                safeLog(`Completed stream quest`);
                 return;
             }
         }
-        const streamEndpoints = [
-            `/quests/${questId}/stream-heartbeat`,
-            `/quests/${questId}/stream`,
-        ];
-        for (const endpoint of streamEndpoints) {
+        const eps = [`/quests/${questId}/stream-heartbeat`, `/quests/${questId}/stream`];
+        for (const ep of eps) {
             try {
-                api.logger.log(`[QuestCompleter] Trying REST POST ${endpoint}...`);
-                await api.RestAPI.post({ url: endpoint, body: { questId, terminal: true } });
-                api.logger.log(`[QuestCompleter] Stream heartbeat via REST ${endpoint}`);
+                await api.RestAPI.post({ url: ep, body: { questId, terminal: true } });
+                safeLog(`Stream via REST ${ep}`);
                 return;
             }
-            catch (e) {
-                api.logger.log(`[QuestCompleter] REST POST ${endpoint} failed:`, e);
-            }
+            catch { /* try next */ }
         }
     }
-    catch (err) {
-        api.logger.error(`[QuestCompleter] Stream quest ${questId} error:`, err);
+    catch (e) {
+        safeError(`Stream quest ${questId}`, e);
     }
 }
 async function claimQuestReward(questId) {
     try {
-        api.logger.log(`[QuestCompleter] Claiming reward for ${questId}`);
-        const claimModule = api.metro.findByProps('claimQuestReward', 'claimReward', 'claimQuestRewards');
-        if (claimModule) {
-            api.logger.log(`[QuestCompleter] Found claim module:`, Object.keys(claimModule));
-            if (claimModule.claimQuestReward) {
-                await claimModule.claimQuestReward(questId);
-                api.logger.log(`[QuestCompleter] Claimed reward for ${questId}`);
+        safeLog(`Claiming reward for ${questId}`);
+        const mod = api.metro.findByProps('claimQuestReward', 'claimReward', 'claimQuestRewards');
+        if (mod) {
+            safeLog(`Claim module: ${Object.keys(mod).join(', ')}`);
+            if (mod.claimQuestReward) {
+                await mod.claimQuestReward(questId);
+                safeLog(`Claimed reward`);
                 return;
             }
-            if (claimModule.claimReward) {
-                await claimModule.claimReward(questId);
-                api.logger.log(`[QuestCompleter] Claimed reward for ${questId}`);
+            if (mod.claimReward) {
+                await mod.claimReward(questId);
+                safeLog(`Claimed reward`);
                 return;
             }
-            if (claimModule.claimQuestRewards) {
-                await claimModule.claimQuestRewards([questId]);
-                api.logger.log(`[QuestCompleter] Claimed rewards for ${questId}`);
+            if (mod.claimQuestRewards) {
+                await mod.claimQuestRewards([questId]);
+                safeLog(`Claimed rewards`);
                 return;
             }
         }
-        const claimEndpoints = [
-            `/quests/${questId}/claim-reward`,
-            `/quests/${questId}/claim`,
-            `/quests/${questId}/reward`,
-        ];
-        for (const endpoint of claimEndpoints) {
+        const eps = [`/quests/${questId}/claim-reward`, `/quests/${questId}/claim`, `/quests/${questId}/reward`];
+        for (const ep of eps) {
             try {
-                api.logger.log(`[QuestCompleter] Trying REST POST ${endpoint}...`);
-                await api.RestAPI.post({ url: endpoint });
-                api.logger.log(`[QuestCompleter] Reward claimed via REST ${endpoint}`);
+                await api.RestAPI.post({ url: ep });
+                safeLog(`Claimed via REST ${ep}`);
                 return;
             }
-            catch (e) {
-                api.logger.log(`[QuestCompleter] REST POST ${endpoint} failed:`, e);
-            }
+            catch { /* try next */ }
         }
     }
-    catch (err) {
-        api.logger.error(`[QuestCompleter] Claim reward for ${questId} error:`, err);
+    catch (e) {
+        safeError(`Claim reward ${questId}`, e);
     }
 }
 function patchQuestModule(module, moduleName) {
-    api.logger.log(`[QuestCompleter] Patching module ${moduleName}`);
-    // Patch fetchQuests to trigger processing after quests are loaded
-    if (module.fetchQuests) {
-        api.patcher.after(module, 'fetchQuests', async (result) => {
-            if (!isRunning)
+    try {
+        safeLog(`Patching ${moduleName}`);
+        if (module.fetchQuests) {
+            api.patcher.after(module, 'fetchQuests', async (result) => {
+                if (!isRunning)
+                    return result;
+                safeLog(`Patched fetchQuests in ${moduleName}`);
+                setTimeout(() => { try {
+                    processQuests();
+                }
+                catch { } }, 1000);
                 return result;
-            api.logger.log(`[QuestCompleter] Patched fetchQuests called in ${moduleName}`);
-            setTimeout(() => processQuests(), 1000);
-            return result;
-        });
+            });
+        }
+        if (module.getQuests) {
+            api.patcher.after(module, 'getQuests', async (result) => {
+                if (!isRunning)
+                    return result;
+                safeLog(`Patched getQuests in ${moduleName}`);
+                setTimeout(() => { try {
+                    processQuests();
+                }
+                catch { } }, 1000);
+                return result;
+            });
+        }
+        if (module.enrollQuest) {
+            api.patcher.after(module, 'enrollQuest', async (result, args) => {
+                if (!isRunning)
+                    return result;
+                const qid = args?.[0];
+                safeLog(`Patched enrollQuest for ${qid} in ${moduleName}`);
+                if (qid && (__settings || {}).autoComplete) {
+                    setTimeout(() => { try {
+                        completeQuestTasks(qid, {});
+                    }
+                    catch { } }, 2000);
+                }
+                return result;
+            });
+        }
+        if (module.reportVideoProgress) {
+            api.patcher.after(module, 'reportVideoProgress', async (result, args) => {
+                if (!isRunning)
+                    return result;
+                const qid = args?.[0];
+                safeLog(`Patched reportVideoProgress for ${qid} in ${moduleName}`);
+                if (qid && (__settings || {}).autoComplete) {
+                    setTimeout(() => { try {
+                        processQuests();
+                    }
+                    catch { } }, 3000);
+                }
+                return result;
+            });
+        }
+        if (module.sendQuestHeartbeat) {
+            api.patcher.after(module, 'sendQuestHeartbeat', async (result, args) => {
+                if (!isRunning)
+                    return result;
+                const qid = args?.[0];
+                safeLog(`Patched sendQuestHeartbeat for ${qid} in ${moduleName}`);
+                if (qid && (__settings || {}).autoComplete) {
+                    setTimeout(() => { try {
+                        processQuests();
+                    }
+                    catch { } }, 3000);
+                }
+                return result;
+            });
+        }
+        if (module.claimQuestReward) {
+            api.patcher.after(module, 'claimQuestReward', async (result) => {
+                if (!isRunning)
+                    return result;
+                safeLog(`Patched claimQuestReward in ${moduleName}`);
+                return result;
+            });
+        }
     }
-    if (module.getQuests) {
-        api.patcher.after(module, 'getQuests', async (result) => {
-            if (!isRunning)
-                return result;
-            api.logger.log(`[QuestCompleter] Patched getQuests called in ${moduleName}`);
-            setTimeout(() => processQuests(), 1000);
-            return result;
-        });
-    }
-    if (module.enrollQuest) {
-        api.patcher.after(module, 'enrollQuest', async (result, args) => {
-            if (!isRunning)
-                return result;
-            const questId = args?.[0];
-            api.logger.log(`[QuestCompleter] Patched enrollQuest called for ${questId} in ${moduleName}`);
-            if (questId && __settings?.autoComplete) {
-                setTimeout(() => completeQuestTasks(questId, {}), 2000);
-            }
-            return result;
-        });
-    }
-    if (module.reportVideoProgress) {
-        api.patcher.after(module, 'reportVideoProgress', async (result, args) => {
-            if (!isRunning)
-                return result;
-            const questId = args?.[0];
-            api.logger.log(`[QuestCompleter] Patched reportVideoProgress for ${questId} in ${moduleName}`);
-            if (questId && __settings?.autoComplete) {
-                setTimeout(() => processQuests(), 3000);
-            }
-            return result;
-        });
-    }
-    if (module.sendQuestHeartbeat) {
-        api.patcher.after(module, 'sendQuestHeartbeat', async (result, args) => {
-            if (!isRunning)
-                return result;
-            const questId = args?.[0];
-            api.logger.log(`[QuestCompleter] Patched sendQuestHeartbeat for ${questId} in ${moduleName}`);
-            if (questId && __settings?.autoComplete) {
-                setTimeout(() => processQuests(), 3000);
-            }
-            return result;
-        });
-    }
-    if (module.claimQuestReward) {
-        api.patcher.after(module, 'claimQuestReward', async (result, args) => {
-            if (!isRunning)
-                return result;
-            api.logger.log(`[QuestCompleter] Patched claimQuestReward called in ${moduleName}`);
-            return result;
-        });
+    catch (e) {
+        safeError(`Patch failed for ${moduleName}`, e);
     }
 }
 
+exports.selfTest = selfTest;
 exports.start = start;
 exports.stop = stop;
