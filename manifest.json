@@ -12,6 +12,6 @@
 	"unbound": {
 		"min": "1.0.0"
 	},
-	"main": "gh/ITZproVenom/unbound-quest-completer@main/dist/bundle.js",
-	"url": "https://cdn.jsdelivr.net/gh/ITZproVenom/unbound-quest-completer@main/manifest.json"
+	"main": "unbound-quest-completer/dist/bundle.js",
+	"url": "https://itzprovenom.github.io/unbound-quest-completer/dist/bundle.js"
 }
