@@ -20,25 +20,43 @@ function err(msg, e) {
     lastError = msg;
 }
 async function restGet(url) {
-    return api.RestAPI.get({ url });
+    try {
+        return await api.RestAPI.get({ url });
+    }
+    catch (e) {
+        // Fallback to native fetch
+        const res = await fetch(`https://discord.com/api/v9${url}`, {
+            headers: { 'Content-Type': 'application/json' }
+        });
+        return await res.json();
+    }
 }
 async function restPost(url, body) {
-    return api.RestAPI.post({ url, body });
+    try {
+        return await api.RestAPI.post({ url, body });
+    }
+    catch (e) {
+        // Fallback to native fetch
+        const res = await fetch(`https://discord.com/api/v9${url}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: body ? JSON.stringify(body) : undefined
+        });
+        return await res.json();
+    }
 }
 async function completeQuest(questId, quest) {
     log(`Processing quest: ${questId}`);
-    // Check if already completed
     if (quest.completedAt) {
         log(`Quest ${questId} already completed`);
         return;
     }
-    // Try to enroll first
+    // Try to enroll
     try {
         await restPost(`/quests/${questId}/enroll`);
         log(`Enrolled in quest ${questId}`);
     }
     catch { /* already enrolled or not needed */ }
-    // Get quest config for task type
     const config = quest.config ?? {};
     const taskConfig = config.taskConfigV2 ?? config.taskConfig ?? {};
     const taskTypes = Object.keys(taskConfig);
@@ -99,11 +117,10 @@ async function processQuests() {
         return;
     try {
         log('processQuests() called');
-        // Fetch quests via REST API
         let quests = [];
         try {
             const res = await restGet('/quests/@me');
-            log(`Fetched quests: ${JSON.stringify(res)?.slice(0, 500)}`);
+            log(`Fetched quests raw: ${JSON.stringify(res)?.slice(0, 500)}`);
             if (res && Array.isArray(res))
                 quests = res;
             else if (res && res.quests && Array.isArray(res.quests))
@@ -129,52 +146,53 @@ async function processQuests() {
         err('processQuests failed', e);
     }
 }
-function start() {
+// === SELF-EXECUTING: runs immediately when module loads ===
+log('===== QUEST COMPLETER v1.0.3 LOADING =====');
+log('Self-executing on module load (no start() wait)');
+const s = __settings || {};
+log(`Settings: enabled=${s.enabled} autoComplete=${s.autoComplete} autoClaim=${s.autoClaim} debug=${s.debug}`);
+isRunning = true;
+const intervalMs = s.debug ? 30000 : 300000;
+log(`Starting quest loop (interval: ${intervalMs}ms)`);
+intervalId = setInterval(() => {
+    if (!isRunning)
+        return;
+    processQuests().catch(e => err('Loop error', e));
+}, intervalMs);
+// Immediate attempt
+setTimeout(() => {
     try {
-        if (isRunning)
-            return;
-        isRunning = true;
-        log('===== STARTING QUEST COMPLETER v1.0.2 =====');
-        log('Using REST API only (no metro module lookups)');
-        const s = __settings || {};
-        log(`Settings: enabled=${s.enabled} autoComplete=${s.autoComplete} autoClaim=${s.autoClaim} debug=${s.debug}`);
-        // Start loop
-        const intervalMs = s.debug ? 30000 : 300000;
-        log(`Starting quest loop (interval: ${intervalMs}ms)`);
-        intervalId = setInterval(() => {
-            if (!isRunning)
-                return;
-            processQuests().catch(e => err('Loop error', e));
-        }, intervalMs);
-        // Immediate attempt
-        setTimeout(() => {
-            try {
-                processQuests();
-            }
-            catch (e) {
-                err('Initial processQuests failed', e);
-            }
-        }, 3000);
-        log('Startup complete - plugin is running');
+        processQuests();
     }
     catch (e) {
-        isRunning = false;
-        err('start() threw', e);
-        throw e;
+        err('Initial processQuests failed', e);
     }
+}, 3000);
+log('Plugin started - loop active');
+// === EXPORTS (for Unbound lifecycle) ===
+function start() {
+    if (isRunning)
+        return;
+    isRunning = true;
+    log('start() called - resuming');
+    intervalId = setInterval(() => {
+        if (!isRunning)
+            return;
+        processQuests().catch(e => err('Loop error', e));
+    }, intervalMs);
+    setTimeout(() => { try {
+        processQuests();
+    }
+    catch { } }, 3000);
+    log('start() complete');
 }
 function stop() {
-    try {
-        isRunning = false;
-        if (intervalId) {
-            clearInterval(intervalId);
-            intervalId = null;
-        }
-        log('Stopped');
+    isRunning = false;
+    if (intervalId) {
+        clearInterval(intervalId);
+        intervalId = null;
     }
-    catch (e) {
-        err('stop() threw', e);
-    }
+    log('stop() called');
 }
 function selfTest() {
     const s = __settings || {};
