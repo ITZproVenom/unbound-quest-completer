@@ -12,6 +12,6 @@
 	"unbound": {
 		"min": "1.0.0"
 	},
-	"main": "index.js",
+	"main": "dist/bundle.js",
 	"url": "https://itzprovenom.github.io/unbound-quest-completer/dist/bundle.js"
 }
