@@ -1,0 +1,17 @@
+{
+	"id": "unbound.quest-completer",
+	"name": "Quest Completer",
+	"description": "Automatically completes Discord quests in the background.",
+	"authors": [
+		{
+			"name": "EVE",
+			"id": "0"
+		}
+	],
+	"version": "1.0.0",
+	"unbound": {
+		"min": "1.0.0"
+	},
+	"main": "index.tsx",
+	"url": "https://<YOUR-HOST>/dist/bundle.js"
+}
