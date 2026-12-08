@@ -2,209 +2,202 @@
 
 var api = require('@unbound-app/api');
 
-let isRunning = false;
-let intervalId = null;
-let lastError = null;
-let lastResult = null;
+const LOG = '[QuestCompleter]';
+let timer = null;
+let running = false;
+let booted = false;
+let lastToastAt = 0;
 function log(msg) {
     try {
-        api.logger.log('[QuestCompleter] ' + msg);
+        api.logger.log(LOG + ' ' + msg);
     }
-    catch { }
-}
-function err(msg, e) {
-    try {
-        api.logger.error('[QuestCompleter] ' + msg, e);
+    catch {
+        /* noop */
     }
-    catch { }
-    lastError = msg;
 }
-async function restGet(url) {
+function logErr(msg, err) {
     try {
-        return await api.RestAPI.get({ url });
+        api.logger.warn(LOG + ' ' + msg + ': ' + (err?.message ?? String(err)));
+    }
+    catch {
+        /* noop */
+    }
+}
+/** Visible toast so we get real feedback instead of guessing. */
+function say(title, content, throttleMs = 0) {
+    try {
+        const now = Date.now();
+        if (throttleMs && now - lastToastAt < throttleMs)
+            return;
+        lastToastAt = now;
+        api.toasts.toast({ title, content, duration: 6000 });
+    }
+    catch {
+        /* noop */
+    }
+    log(title + (content ? ' | ' + content : ''));
+}
+const TARGETED_CONTENT = {
+    QUEST_HOME_MOBILE: 1,
+};
+function questName(q) {
+    return q.config?.messages?.questName?.trim() || q.id;
+}
+function eligible(q) {
+    if (!q?.id)
+        return false;
+    if (q.preview)
+        return false;
+    if (q.userStatus?.enrolledAt)
+        return false;
+    const now = Date.now();
+    if (q.config?.expiresAt && new Date(q.config.expiresAt).getTime() <= now)
+        return false;
+    if (q.config?.startsAt && new Date(q.config.startsAt).getTime() > now)
+        return false;
+    return true;
+}
+function questStore() {
+    try {
+        return api.flux.getStore('Quest', { lazy: false });
     }
     catch (e) {
-        // Fallback to native fetch
-        const res = await fetch(`https://discord.com/api/v9${url}`, {
-            headers: { 'Content-Type': 'application/json' }
-        });
-        return await res.json();
+        logErr('getStore("Quest") failed', e);
+        return undefined;
     }
 }
-async function restPost(url, body) {
+function readQuests(store) {
+    if (!store)
+        return [];
+    const out = [];
     try {
-        return await api.RestAPI.post({ url, body });
-    }
-    catch (e) {
-        // Fallback to native fetch
-        const res = await fetch(`https://discord.com/api/v9${url}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: body ? JSON.stringify(body) : undefined
-        });
-        return await res.json();
-    }
-}
-async function completeQuest(questId, quest) {
-    log(`Processing quest: ${questId}`);
-    if (quest.completedAt) {
-        log(`Quest ${questId} already completed`);
-        return;
-    }
-    // Try to enroll
-    try {
-        await restPost(`/quests/${questId}/enroll`);
-        log(`Enrolled in quest ${questId}`);
-    }
-    catch { /* already enrolled or not needed */ }
-    const config = quest.config ?? {};
-    const taskConfig = config.taskConfigV2 ?? config.taskConfig ?? {};
-    const taskTypes = Object.keys(taskConfig);
-    log(`Quest ${questId} task types: ${taskTypes.join(', ')}`);
-    for (const taskType of taskTypes) {
-        const task = taskConfig[taskType];
-        log(`Task ${taskType}: ${JSON.stringify(task).slice(0, 200)}`);
-        try {
-            switch (taskType) {
-                case 'WATCH_VIDEO':
-                case 'WATCH_VIDEO_ON_MOBILE': {
-                    const target = task?.target ?? 1;
-                    await restPost(`/quests/${questId}/video-progress`, { progress: target, completed: true });
-                    log(`Video progress reported for ${questId}`);
-                    break;
-                }
-                case 'PLAY_ACTIVITY':
-                case 'PLAY_ON_DESKTOP':
-                case 'PLAY_ON_DESKTOP_V2': {
-                    await restPost(`/quests/${questId}/activity`, { questId, terminal: true });
-                    log(`Activity completed for ${questId}`);
-                    break;
-                }
-                case 'PLAY_ON_XBOX':
-                case 'PLAY_ON_PLAYSTATION': {
-                    log(`Skipping console quest ${questId} (requires linked account)`);
-                    break;
-                }
-                case 'STREAM_ON_DESKTOP': {
-                    log(`Skipping stream quest ${questId} (requires active stream)`);
-                    break;
-                }
-                case 'ACHIEVEMENT_IN_ACTIVITY':
-                case 'ACHIEVEMENT_IN_GAME': {
-                    log(`Skipping achievement quest ${questId} (server-side)`);
-                    break;
-                }
-                default: {
-                    await restPost(`/quests/${questId}/complete`, { taskType });
-                    log(`Generic completion for ${questId}/${taskType}`);
-                    break;
-                }
+        if (store.quests instanceof Map) {
+            for (const q of store.quests.values())
+                if (q)
+                    out.push(q);
+        }
+        else if (Array.isArray(store.quests)) {
+            for (const q of store.quests)
+                if (q)
+                    out.push(q);
+        }
+        else if (store.quests && typeof store.quests === 'object') {
+            for (const k of Object.keys(store.quests)) {
+                const q = store.quests[k];
+                if (q && typeof q === 'object')
+                    out.push(q);
             }
         }
-        catch (e) {
-            log(`Task ${taskType} failed for ${questId}: ${e}`);
-        }
     }
-    // Try claiming reward
-    try {
-        await restPost(`/quests/${questId}/claim-reward`);
-        log(`Reward claimed for ${questId}`);
+    catch (e) {
+        logErr('readQuests failed', e);
     }
-    catch { }
+    return out;
 }
-async function processQuests() {
-    if (!isRunning)
-        return;
+async function fetchQuests() {
     try {
-        log('processQuests() called');
-        let quests = [];
-        try {
-            const res = await restGet('/quests/@me');
-            log(`Fetched quests raw: ${JSON.stringify(res)?.slice(0, 500)}`);
-            if (res && Array.isArray(res))
-                quests = res;
-            else if (res && res.quests && Array.isArray(res.quests))
-                quests = res.quests;
-        }
-        catch (e) {
-            log(`REST /quests/@me failed: ${e}`);
+        await api.flux.dispatch({ type: 'QUESTS_FETCH_CURRENT_QUESTS_BEGIN', payload: {} });
+        log('dispatched QUESTS_FETCH_CURRENT_QUESTS_BEGIN');
+    }
+    catch (e) {
+        logErr('fetch dispatch failed', e);
+    }
+}
+async function enroll(q, index) {
+    const payload = {
+        questId: q.id,
+        questContent: TARGETED_CONTENT.QUEST_HOME_MOBILE,
+        questContentCTA: 'quest_tile',
+        sourceQuestContent: TARGETED_CONTENT.QUEST_HOME_MOBILE,
+        questContentPosition: index,
+        questContentRowIndex: Math.floor(index / 3),
+    };
+    try {
+        await api.flux.dispatch({ type: 'QUESTS_ENROLL_BEGIN', payload });
+        log('enrolled ' + questName(q) + ' (' + q.id + ')');
+        return true;
+    }
+    catch (e) {
+        logErr('enroll failed for ' + questName(q), e);
+        return false;
+    }
+}
+async function cycle() {
+    if (running)
+        return;
+    running = true;
+    try {
+        const store = questStore();
+        if (!store) {
+            say('Quest Completer', 'No Quest store found', 20000);
             return;
         }
-        log(`Found ${quests.length} quests`);
-        for (const q of quests) {
-            try {
-                await completeQuest(q.id, q);
-            }
-            catch (e) {
-                err(`Failed to process quest ${q.id}`, e);
-            }
+        await fetchQuests();
+        await new Promise(r => setTimeout(r, 1500));
+        const store2 = questStore();
+        const quests = readQuests(store2);
+        log('quests in store: ' + quests.length);
+        const pending = quests.filter(eligible);
+        if (!pending.length) {
+            say('Quest Completer', 'No enrollable quests (' + quests.length + ' total)', 60000);
+            return;
         }
-        lastResult = `Processed ${quests.length} quests`;
-        log(lastResult);
+        say('Quest Completer', 'Found ' + pending.length + ' quests to enroll');
+        let ok = 0;
+        for (let i = 0; i < pending.length && i < 10; i++) {
+            if (await enroll(pending[i], i))
+                ok++;
+            await new Promise(r => setTimeout(r, 800));
+        }
+        say('Quest Completer', 'Enrolled in ' + ok + '/' + Math.min(pending.length, 10) + ' quests');
     }
     catch (e) {
-        err('processQuests failed', e);
+        logErr('cycle failed', e);
+        say('Quest Completer', 'Error: ' + (e?.message ?? String(e)), 20000);
+    }
+    finally {
+        running = false;
     }
 }
-// === SELF-EXECUTING: runs immediately when module loads ===
-log('===== QUEST COMPLETER v1.0.3 LOADING =====');
-log('Self-executing on module load (no start() wait)');
-const s = __settings || {};
-log(`Settings: enabled=${s.enabled} autoComplete=${s.autoComplete} autoClaim=${s.autoClaim} debug=${s.debug}`);
-isRunning = true;
-const intervalMs = s.debug ? 30000 : 300000;
-log(`Starting quest loop (interval: ${intervalMs}ms)`);
-intervalId = setInterval(() => {
-    if (!isRunning)
+function boot() {
+    if (booted) {
+        log('already booted, ignoring duplicate boot');
         return;
-    processQuests().catch(e => err('Loop error', e));
-}, intervalMs);
-// Immediate attempt
-setTimeout(() => {
-    try {
-        processQuests();
     }
-    catch (e) {
-        err('Initial processQuests failed', e);
-    }
-}, 3000);
-log('Plugin started - loop active');
-// === EXPORTS (for Unbound lifecycle) ===
+    booted = true;
+    say('Quest Completer', 'Loaded v1.1.0', 0);
+    cycle();
+    timer = setInterval(cycle, 30000);
+}
 function start() {
-    if (isRunning)
-        return;
-    isRunning = true;
-    log('start() called - resuming');
-    intervalId = setInterval(() => {
-        if (!isRunning)
-            return;
-        processQuests().catch(e => err('Loop error', e));
-    }, intervalMs);
-    setTimeout(() => { try {
-        processQuests();
+    try {
+        boot();
     }
-    catch { } }, 3000);
-    log('start() complete');
+    catch (e) {
+        logErr('start failed', e);
+        say('Quest Completer', 'start failed: ' + (e?.message ?? String(e)));
+    }
+    return Promise.resolve();
 }
 function stop() {
-    isRunning = false;
-    if (intervalId) {
-        clearInterval(intervalId);
-        intervalId = null;
+    try {
+        if (timer)
+            clearInterval(timer);
+        timer = null;
+        log('stopped');
     }
-    log('stop() called');
+    catch {
+        /* noop */
+    }
+    return Promise.resolve();
 }
-function selfTest() {
-    const s = __settings || {};
-    return {
-        running: isRunning,
-        lastError,
-        lastResult,
-        hasSettings: !!__settings,
-        debug: s.debug,
-    };
+// Run immediately too, in case the loader does not call start().
+try {
+    boot();
+}
+catch (e) {
+    logErr('boot failed', e);
 }
 
-exports.selfTest = selfTest;
 exports.start = start;
 exports.stop = stop;
