@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import fs from 'node:fs';
+import describeQuest from '../src/quest.mjs';
+const past='2020-01-01T00:00:00Z', future='2099-01-01T00:00:00Z';
+const config={startsAt:past,expiresAt:future,rewardsConfig:{rewardsExpireAt:future},taskConfigV2:{tasks:{PLAY_ON_DESKTOP:{target:60}}}};
 import createQuestPlugin from '../src/plugin.mjs';
 const bundle=fs.readFileSync('index.js','utf8');
 function harness(quests, storeName="Quests", extra={}) {
@@ -12,8 +15,8 @@ function harness(quests, storeName="Quests", extra={}) {
 }
 test("load, stop, restart", ()=>{const x=harness([]);if(x.jobs.size!==0)throw Error("eager");x.plugin.start();x.plugin.start();if(x.jobs.size!==1)throw Error("duplicate");x.plugin.stop();if(x.jobs.size!==0)throw Error("leak");x.plugin.start();x.tick();if(!x.plugin.selfTest().ok)throw Error("restart");});
 test("missing store retries", ()=>{const x=harness([],"Missing");x.plugin.start();x.tick();if(x.plugin.selfTest().ok||x.jobs.size!==1)throw Error("retry");x.plugin.stop();});
-test("72 server quests, filtering and status", ()=>{const q=Array.from({length:72},(_,i)=>({id:String(i),config:{expiresAt:"2099-01-01"},userStatus:i===0?{completedAt:"yes"}:i===1?{enrolledAt:"yes"}:{}}));const x=harness(new Map(q.map(a=>[a.id,a])));x.plugin.start();x.tick();const d=x.plugin.selfTest().detail;if(!d.includes("72 quests")||!d.includes("70 available")||!d.includes("1 in progress")||!d.includes("1 completed"))throw Error(d);});
-test("actual progress transition reminder", ()=>{const q={id:"a",userStatus:{enrolledAt:"yes"}};const x=harness([q],"QuestStore");x.plugin.start();x.tick();q.userStatus.completedAt="yes";x.tick();if(!x.notices.some(n=>n.includes("Claim rewards in Discord")))throw Error("missing reminder");});
+test("72 server quests, filtering and status", ()=>{const q=Array.from({length:72},(_,i)=>({id:String(i),config,isEligible:true,userStatus:i===0?{completedAt:past,claimedAt:null}:i===1?{enrolledAt:past}:null}));const x=harness(new Map(q.map(a=>[a.id,a])));x.plugin.start();x.tick();const d=x.plugin.selfTest().detail;if(!d.includes("72 quests")||!d.includes("70 available")||!d.includes("1 enrolled")||!d.includes("1 ready to claim"))throw Error(d);});
+test("actual progress transition reminder", ()=>{const q={id:"a",config,userStatus:{enrolledAt:past,claimedAt:null}};const x=harness([q],"QuestStore");x.plugin.start();x.tick();q.userStatus.completedAt=past;x.tick();if(!x.notices.some(n=>n.includes("Claim rewards in Discord")))throw Error("missing reminder");});
 test("loader expression and named exports", ()=>{const entry=new Function("unbound","logger","setTimeout","clearTimeout","React","return "+bundle)({}, {},()=>1,()=>{},{});for(const n of ["start","stop","SettingsPanel","selfTest"])if(typeof entry[n]!=="function")throw Error(n);});
 test("zero quest store differs from missing", ()=>{const x=harness({});x.plugin.start();x.tick();if(!x.plugin.selfTest().ok||!x.plugin.selfTest().detail.includes("0 quests"))throw Error("empty");});
 
@@ -33,7 +36,7 @@ test('an opaque getter cannot shadow a populated store or masquerade as empty', 
 
 test('only active desktop tasks get instructions; counters come from the store', () => {
   function quest(id, kind, config={}) {
-    return {id, userStatus:{enrolledAt:'yes',progress:{[kind]:{value:11}}},
+    return {id, userStatus:{enrolledAt:past,progress:{[kind]:{value:11}}},
       config:{messages:{questName:id},taskConfigV2:{tasks:{[kind]:{target:60}}},...config}};
   }
   const x = harness([quest('play','PLAY_ON_DESKTOP'),quest('stream','STREAM_ON_DESKTOP'),
@@ -79,4 +82,28 @@ test('the URL install entry, generated bundle and running version match the rele
   plugin.start();
   assert.ok(notices[0].startsWith('v'+manifest.version+' loaded.'));
   plugin.stop();
+});
+
+test('missing, malformed or unoffered records are never Available', () => {
+  const state=(q,offered=false)=>describeQuest({id:'q',config,...q},Date.now(),offered).stage;
+  for (const q of [{},{userStatus:{}},{userStatus:{enrolledAt:'bad'}},{user_status:'new shape'}]) {
+    assert.equal(state(q,true),'Unknown');
+  }
+  assert.equal(state({user_status:null}),'Unknown');
+  assert.equal(state({user_status:null},true),'Available');
+  assert.equal(state({user_status:null,isEligible:false},true),'Not eligible');
+  assert.equal(state({config:{},user_status:null},true),'Unknown');
+});
+
+test('claimability requires a real completion timestamp, explicit unclaimed status and a valid claim window', () => {
+  const state=(userStatus,rewardsConfig=config.rewardsConfig)=>describeQuest({id:'q',config:{...config,rewardsConfig},userStatus},Date.now()).stage;
+  const full={enrolledAt:past,progress:{PLAY_ON_DESKTOP:{value:60}},claimedAt:null};
+  assert.equal(state(full),'In progress');
+  assert.equal(state({...full,completedAt:'yes'}),'Unknown');
+  assert.equal(state({...full,completedAt:future}),'Unknown');
+  assert.equal(state({...full,completedAt:past,claimedAt:undefined}),'Requirements met');
+  assert.equal(state({...full,completedAt:past},{rewardsExpireAt:past}),'Requirements met');
+  assert.equal(state({...full,completedAt:past},{}),'Requirements met');
+  assert.equal(state({...full,completedAt:past},{rewardsExpireAt:null}),'Ready to claim');
+  assert.equal(state({...full,completedAt:past,claimedAt:past}),'Claimed');
 });

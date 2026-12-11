@@ -1,3 +1,5 @@
+import describeQuest from './quest.mjs';
+
 export default function createQuestPlugin(api, log, later, cancel, React) {
   "use strict";
   const VERSION = "2.1.0";
@@ -49,17 +51,6 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     }
     return null;
   }
-  function timestamp(input) {
-    if (input instanceof Date) return input.getTime();
-    if (typeof input === "number") return input < 1e12 ? input * 1000 : input;
-    if (typeof input === "string" && input.trim()) return Date.parse(input);
-    return NaN;
-  }
-  function taskHint(kind) {
-    if (kind === "PLAY_ON_DESKTOP") return "Play the game with the Discord desktop app running.";
-    if (kind === "STREAM_ON_DESKTOP") return "Stream the game from desktop to a friend in a voice channel.";
-    return "";
-  }
   async function openQuestHome() {
     if (!active) return;
     try {
@@ -72,35 +63,14 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
       }
     }
   }
-  function rowsFor(list, now) {
-    const rows = new Map();
+  function rowsFor(list, now, offered, blocked) {
+    const unique = new Map();
     for (const q of list) {
-      if (!q || typeof q.id !== "string" || q.preview === true || q.config?.preview === true) continue;
-      const config = q.config || {}, status = q.userStatus || q.user_status || {};
-      const expires = timestamp(config.expiresAt ?? config.expires_at);
-      const starts = timestamp(config.startsAt ?? config.starts_at);
-      let stage = "Available";
-      if (status.claimedAt || status.claimed_at) stage = "Claimed";
-      else if (status.completedAt || status.completed_at) stage = "Completed";
-      else if (Number.isFinite(expires) && expires <= now) stage = "Expired";
-      else if (Number.isFinite(starts) && starts > now) stage = "Upcoming";
-      else if (status.enrolledAt || status.enrolled_at) stage = "In progress";
-      const tasks = config.taskConfigV2?.tasks || config.taskConfig?.tasks || config.task_config_v2?.tasks || config.task_config?.tasks || {};
-      const progress = status.progress || {};
-      const detail = Object.entries(tasks).map(([kind,t]) => {
-        const p = progress[kind], raw = typeof p === "number" ? p : p?.value;
-        const target = t?.target;
-        const label = kind.replace(/_/g," ");
-        const counter = Number.isFinite(raw) && Number.isFinite(target) && target > 0
-          ? ": " + Math.max(0, Math.min(raw, target)) + "/" + target : "";
-        const hint = stage === "Available" || stage === "In progress" ? taskHint(kind) : "";
-        return label + counter + (hint ? " · " + hint : "");
-      }).join(" · ");
-      const name = config.messages?.questName ?? config.messages?.quest_name ?? config.application?.name ?? "Quest";
-      rows.set(q.id,{id:q.id,name:typeof name==="string"?name:"Quest",stage,detail,expires});
+      const row = describeQuest(q,now,offered?.has(q?.id),blocked);
+      if (row) unique.set(row.id,row);
     }
-    const priority = {"In progress":0,"Completed":1,"Available":2,"Upcoming":3,"Claimed":4,"Expired":5};
-    return Array.from(rows.values()).sort((a,b)=>priority[a.stage]-priority[b.stage]||(Number.isFinite(a.expires)?a.expires:Infinity)-(Number.isFinite(b.expires)?b.expires:Infinity)||a.name.localeCompare(b.name));
+    const order=['Ready to claim','In progress','Enrolled','Available','Requirements met','Unknown','Upcoming','Not eligible','Enrollment paused','Claimed','Expired'];
+    return Array.from(unique.values()).sort((a,b)=>order.indexOf(a.stage)-order.indexOf(b.stage)||(a.expires||Infinity)-(b.expires||Infinity)||a.name.localeCompare(b.name));
   }
   function scan(force=false) {
     if (!active) return;
@@ -120,15 +90,15 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
       const rows = rowsFor(found.list,Date.now());
       const counts = Object.create(null);
       for (const row of rows) counts[row.stage]=(counts[row.stage]||0)+1;
-      const detail = `${rows.length} quests · ${counts["Available"]||0} available · ${counts["In progress"]||0} in progress · ${counts["Completed"]||0} completed`;
+      const detail = `${rows.length} quests · ${counts["Available"]||0} available · ${counts["In progress"]||0} in progress · ${counts["Enrolled"]||0} enrolled · ${counts["Ready to claim"]||0} ready to claim · ${counts["Unknown"]||0} unknown`;
       const key = JSON.stringify([found.name,rows.map(x=>[x.id,x.stage,x.detail,x.name,x.expires])]);
       if (key !== lastKey || force) {
         note("log",found.name+": "+detail);
         if (source !== found.name || (snapshot.phase !== "Ready" && rows.length)) toast(detail);
         if (source === found.name && snapshot.phase === "Ready") {
           const before = new Map(snapshot.rows.map(q=>[q.id,q.stage]));
-          const finished = rows.filter(q=>q.stage==="Completed"&&before.get(q.id)==="In progress");
-          if (finished.length) toast(finished.length+" quest(s) completed. Claim rewards in Discord.");
+          const finished = rows.filter(q=>q.stage==="Ready to claim" && before.has(q.id) && before.get(q.id)!=="Ready to claim");
+          if (finished.length) toast(finished.length+" quest(s) ready to claim. Claim rewards in Discord.");
         }
         source=found.name;
         set({phase:rows.length?"Ready":"Quest store empty",rows,detail:detail+" · "+found.name});

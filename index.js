@@ -1,4 +1,4 @@
-(function createQuestPlugin(api, log, later, cancel, React) {
+((describeQuest) => (function createQuestPlugin(api, log, later, cancel, React) {
   "use strict";
   const VERSION = "2.1.0";
   let active = false, timer = null, delay = 1000, lastKey = "", source = "", lastError = "";
@@ -49,17 +49,6 @@
     }
     return null;
   }
-  function timestamp(input) {
-    if (input instanceof Date) return input.getTime();
-    if (typeof input === "number") return input < 1e12 ? input * 1000 : input;
-    if (typeof input === "string" && input.trim()) return Date.parse(input);
-    return NaN;
-  }
-  function taskHint(kind) {
-    if (kind === "PLAY_ON_DESKTOP") return "Play the game with the Discord desktop app running.";
-    if (kind === "STREAM_ON_DESKTOP") return "Stream the game from desktop to a friend in a voice channel.";
-    return "";
-  }
   async function openQuestHome() {
     if (!active) return;
     try {
@@ -72,35 +61,14 @@
       }
     }
   }
-  function rowsFor(list, now) {
-    const rows = new Map();
+  function rowsFor(list, now, offered, blocked) {
+    const unique = new Map();
     for (const q of list) {
-      if (!q || typeof q.id !== "string" || q.preview === true || q.config?.preview === true) continue;
-      const config = q.config || {}, status = q.userStatus || q.user_status || {};
-      const expires = timestamp(config.expiresAt ?? config.expires_at);
-      const starts = timestamp(config.startsAt ?? config.starts_at);
-      let stage = "Available";
-      if (status.claimedAt || status.claimed_at) stage = "Claimed";
-      else if (status.completedAt || status.completed_at) stage = "Completed";
-      else if (Number.isFinite(expires) && expires <= now) stage = "Expired";
-      else if (Number.isFinite(starts) && starts > now) stage = "Upcoming";
-      else if (status.enrolledAt || status.enrolled_at) stage = "In progress";
-      const tasks = config.taskConfigV2?.tasks || config.taskConfig?.tasks || config.task_config_v2?.tasks || config.task_config?.tasks || {};
-      const progress = status.progress || {};
-      const detail = Object.entries(tasks).map(([kind,t]) => {
-        const p = progress[kind], raw = typeof p === "number" ? p : p?.value;
-        const target = t?.target;
-        const label = kind.replace(/_/g," ");
-        const counter = Number.isFinite(raw) && Number.isFinite(target) && target > 0
-          ? ": " + Math.max(0, Math.min(raw, target)) + "/" + target : "";
-        const hint = stage === "Available" || stage === "In progress" ? taskHint(kind) : "";
-        return label + counter + (hint ? " · " + hint : "");
-      }).join(" · ");
-      const name = config.messages?.questName ?? config.messages?.quest_name ?? config.application?.name ?? "Quest";
-      rows.set(q.id,{id:q.id,name:typeof name==="string"?name:"Quest",stage,detail,expires});
+      const row = describeQuest(q,now,offered?.has(q?.id),blocked);
+      if (row) unique.set(row.id,row);
     }
-    const priority = {"In progress":0,"Completed":1,"Available":2,"Upcoming":3,"Claimed":4,"Expired":5};
-    return Array.from(rows.values()).sort((a,b)=>priority[a.stage]-priority[b.stage]||(Number.isFinite(a.expires)?a.expires:Infinity)-(Number.isFinite(b.expires)?b.expires:Infinity)||a.name.localeCompare(b.name));
+    const order=['Ready to claim','In progress','Enrolled','Available','Requirements met','Unknown','Upcoming','Not eligible','Enrollment paused','Claimed','Expired'];
+    return Array.from(unique.values()).sort((a,b)=>order.indexOf(a.stage)-order.indexOf(b.stage)||(a.expires||Infinity)-(b.expires||Infinity)||a.name.localeCompare(b.name));
   }
   function scan(force=false) {
     if (!active) return;
@@ -120,15 +88,15 @@
       const rows = rowsFor(found.list,Date.now());
       const counts = Object.create(null);
       for (const row of rows) counts[row.stage]=(counts[row.stage]||0)+1;
-      const detail = `${rows.length} quests · ${counts["Available"]||0} available · ${counts["In progress"]||0} in progress · ${counts["Completed"]||0} completed`;
+      const detail = `${rows.length} quests · ${counts["Available"]||0} available · ${counts["In progress"]||0} in progress · ${counts["Enrolled"]||0} enrolled · ${counts["Ready to claim"]||0} ready to claim · ${counts["Unknown"]||0} unknown`;
       const key = JSON.stringify([found.name,rows.map(x=>[x.id,x.stage,x.detail,x.name,x.expires])]);
       if (key !== lastKey || force) {
         note("log",found.name+": "+detail);
         if (source !== found.name || (snapshot.phase !== "Ready" && rows.length)) toast(detail);
         if (source === found.name && snapshot.phase === "Ready") {
           const before = new Map(snapshot.rows.map(q=>[q.id,q.stage]));
-          const finished = rows.filter(q=>q.stage==="Completed"&&before.get(q.id)==="In progress");
-          if (finished.length) toast(finished.length+" quest(s) completed. Claim rewards in Discord.");
+          const finished = rows.filter(q=>q.stage==="Ready to claim" && before.has(q.id) && before.get(q.id)!=="Ready to claim");
+          if (finished.length) toast(finished.length+" quest(s) ready to claim. Claim rewards in Discord.");
         }
         source=found.name;
         set({phase:rows.length?"Ready":"Quest store empty",rows,detail:detail+" · "+found.name});
@@ -181,4 +149,65 @@
     return {ok:false,detail:snapshot.phase+": "+snapshot.detail};
   }
   return {start,stop,SettingsPanel,selfTest};
-})(unbound, logger, setTimeout, clearTimeout, React)
+})(unbound, logger, setTimeout, clearTimeout, React))(function describeQuest(q, now, offered=false, blocked=false) {
+  if (!q || typeof q.id !== 'string' || q.preview === true || q.config?.preview === true) return null;
+  const c=q.config || {}, s='userStatus' in q ? q.userStatus : q.user_status;
+  const time=v=>v instanceof Date ? v.getTime() : typeof v==='number' && v>0 ? (v<1e12?v*1000:v) : typeof v==='string' && /^\d{4}-\d\d-\d\dT/.test(v) ? Date.parse(v) : NaN;
+  const field=(obj,a,b)=>obj && typeof obj==='object' ? (a in obj ? obj[a] : obj[b]) : undefined;
+  const stamp=(a,b)=>field(s && typeof s==='object'?s:null,a,b);
+  const past=v=>Number.isFinite(time(v)) && time(v)>0 && time(v)<=now;
+  const enrolled=stamp('enrolledAt','enrolled_at'), done=stamp('completedAt','completed_at'), claimed=stamp('claimedAt','claimed_at');
+  const starts=c.startsAt ?? c.starts_at, ends=c.expiresAt ?? c.expires_at;
+  const rewards=c.rewardsConfig ?? c.rewards_config;
+  const deadline=field(rewards,'rewardsExpireAt','rewards_expire_at');
+  const expires=time(ends), begins=time(starts);
+  const started=Number.isFinite(begins) && begins<=now;
+  const windowOpen=started && Number.isFinite(expires) && now<expires;
+  const cfg=c.taskConfigV2 ?? c.task_config_v2 ?? c.taskConfig ?? c.task_config;
+  const tasks=Object.entries(cfg?.tasks ?? {}), progress=s?.progress || {};
+  const hints={
+    PLAY_ON_DESKTOP:'Play the game with the Discord desktop app running. Not tracked on iPhone.',
+    PLAY_ON_DESKTOP_V2:'Play the game with the Discord desktop app running. Not tracked on iPhone.',
+    STREAM_ON_DESKTOP:'Stream the game from desktop to a friend in a voice channel. Not tracked on iPhone.',
+    WATCH_VIDEO:'Watch in the designated Discord player; it pauses if you switch windows. Check the card for supported devices.',
+    WATCH_VIDEO_ON_MOBILE:'Mobile task: watch in the designated Discord player and keep it open.',
+    PLAY_ON_XBOX:'Play the named game on Xbox with the account linked as instructed. Not an iPhone play task.',
+    PLAY_ON_PLAYSTATION:'Play the named game on PlayStation with the account linked as instructed. Not an iPhone play task.',
+    ACHIEVEMENT_IN_GAME:'Link the game account and perform the stated action. The game reports it; allow up to 36 hours.',
+    PLAY_ACTIVITY:'Launch and play the specified activity from the Discord card. Device support varies.',
+    ACHIEVEMENT_IN_ACTIVITY:'Complete the stated action in the designated activity. The activity reports completion.'
+  };
+  const value=kind=>typeof progress[kind]==='number'?progress[kind]:progress[kind]?.value;
+  const knownTasks=tasks.length>0 && tasks.every(([kind,t])=>Object.hasOwn(hints,kind) && Number.isFinite(t?.target) && t.target>0);
+  const badReceipt=[claimed,done,enrolled].some(v=>v!=null && !past(v));
+  const eligible=q.isEligible ?? q.is_eligible;
+  let stage='Unknown';
+  if (past(claimed)) stage='Claimed';
+  else if (badReceipt) stage='Unknown';
+  else if (past(done)) {
+    // Require explicit unclaimed state. Never infer completion from task counters.
+    const claimWindow=deadline===null || (Number.isFinite(time(deadline)) && time(deadline)>now);
+    stage=claimed===null && claimWindow ? 'Ready to claim' : 'Requirements met';
+  } else if (eligible===false) stage='Not eligible';
+  else if (Number.isFinite(expires) && expires<=now) stage='Expired';
+  else if (Number.isFinite(begins) && begins>now) stage='Upcoming';
+  else if (past(enrolled)) stage=tasks.some(([k])=>Number.isFinite(value(k))&&value(k)>0)?'In progress':'Enrolled';
+  else if (s===null && (offered || eligible===true) && windowOpen && knownTasks) stage=blocked?'Enrollment paused':'Available';
+  const hintsNeeded=!['Expired','Claimed','Requirements met','Ready to claim'].includes(stage);
+  const parts=tasks.map(([k,t])=>{
+    const target=t?.target, n=value(k), timed=Object.hasOwn(hints,k) && !k.startsWith('ACHIEVEMENT');
+    const unit=timed?' s':'';
+    const count=Number.isFinite(target)&&target>0 ? (Number.isFinite(n)?`: ${n}/${target}${unit}`:`: target ${target}${unit}`):'';
+    const txt=t?.messages?.taskDescription ?? t?.messages?.task_description;
+    return k.replace(/_/g,' ')+count+(hintsNeeded?' · '+(Object.hasOwn(hints,k)?hints[k]:'Check the native card for this task.'):'')+(typeof txt==='string'&&txt?' '+txt:'');
+  });
+  const join=String(cfg?.joinOperator ?? cfg?.join_operator ?? '').toLowerCase();
+  if (tasks.length>1) parts.unshift(join==='or'?'Complete any one:':join==='and'?'Complete all:':'See the card for how these tasks combine.');
+  if (stage==='Unknown') parts.push('Availability not confirmed. Load account offers or check Quest Home.');
+  if (stage==='Enrollment paused') parts.push('Discord reports an account enrollment restriction.');
+  if (stage==='Requirements met') parts.push('Completion reported; claim window or unclaimed status not confirmed. Check Discord.');
+  if (Number.isFinite(expires)) parts.push('Quest ends '+new Date(expires).toLocaleDateString());
+  if (Number.isFinite(time(deadline))) parts.push('Claim by '+new Date(time(deadline)).toLocaleDateString());
+  const name=c.messages?.questName ?? c.messages?.quest_name ?? c.application?.name;
+  return {id:q.id,name:typeof name==='string'?name:'Quest '+q.id,stage,detail:parts.join('\n'),expires};
+})
