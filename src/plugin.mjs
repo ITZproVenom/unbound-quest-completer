@@ -19,7 +19,11 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
   function collection(value) {
     if (Array.isArray(value)) return value;
     if (value && typeof value.values === "function") return Array.from(value.values());
-    if (value && typeof value === "object") return Object.values(value);
+    // A Promise, Date or other opaque host object is not an empty quest store.
+    if (value && typeof value === "object") {
+      const proto = Object.getPrototypeOf(value);
+      if (proto === null || proto === Object.prototype) return Object.values(value);
+    }
     return null;
   }
   function read(store) {
@@ -46,6 +50,7 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     return null;
   }
   function timestamp(input) {
+    if (input instanceof Date) return input.getTime();
     if (typeof input === "number") return input < 1e12 ? input * 1000 : input;
     if (typeof input === "string" && input.trim()) return Date.parse(input);
     return NaN;
