@@ -1,14 +1,14 @@
 {
   "id": "unbound.quest-completer",
   "name": "Quest Completer",
-  "description": "Track real Discord quest progress, status and diagnostics.",
+  "description": "View Discord-reported quest progress and open Quest Home to participate or claim earned rewards.",
   "authors": [
     {
       "name": "EVE",
       "id": "0"
     }
   ],
-  "version": "2.0.0",
+  "version": "2.1.0",
   "unbound": {
     "min": "1.0.0"
   },

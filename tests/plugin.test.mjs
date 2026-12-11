@@ -64,3 +64,19 @@ test('Quest Home launch failure gives the manual route', async () => {
   await panelRows(x.plugin).find(r=>r.label==='Open Discord Quest Home').onPress();
   assert.match(x.notices.at(-1), /Settings > Quest/);
 });
+
+test('the URL install entry, generated bundle and running version match the release metadata', () => {
+  const json = name => JSON.parse(fs.readFileSync(name,'utf8'));
+  const manifest = json('manifest.json');
+  assert.equal(new URL(manifest.main, manifest.updates).href, manifest.url);
+  assert.equal(fs.readFileSync(manifest.main,'utf8'), fs.readFileSync('dist/bundle.js','utf8'));
+  assert.equal(manifest.version, json('package.json').version);
+  assert.equal(manifest.version, json('package-lock.json').packages[''].version);
+  const notices = [];
+  const plugin = new Function('unbound','logger','setTimeout','clearTimeout','React',
+    'return '+bundle+'\n//# sourceURL=QuestCompleter.js')({toasts:{show:t=>notices.push(t.content)}}, {log(){}}, ()=>1, ()=>{}, {});
+  assert.deepEqual(notices, []);
+  plugin.start();
+  assert.ok(notices[0].startsWith('v'+manifest.version+' loaded.'));
+  plugin.stop();
+});

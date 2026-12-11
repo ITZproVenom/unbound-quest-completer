@@ -1,6 +1,6 @@
 export default function createQuestPlugin(api, log, later, cancel, React) {
   "use strict";
-  const VERSION = "2.0.0";
+  const VERSION = "2.1.0";
   let active = false, timer = null, delay = 1000, lastKey = "", source = "", lastError = "";
   let snapshot = {phase:"Stopped", rows:[], detail:"Enable the plugin to begin."};
   const subscribers = new Set();
