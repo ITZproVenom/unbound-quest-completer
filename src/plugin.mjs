@@ -1,9 +1,11 @@
 export default function createQuestPlugin(api, log, later, cancel, React) {
   "use strict";
-  const VERSION = "2.0.0";
+  const VERSION = "2.1.0";
   let active = false, timer = null, delay = 1000, lastKey = "", source = "", lastError = "";
   let snapshot = {phase:"Stopped", rows:[], detail:"Enable the plugin to begin."};
   const subscribers = new Set();
+  let removeBackground = null, backgroundState = "Not registered", lastBackgroundAt = null, backgroundGeneration = 0;
+  const pendingCompletions = new Set();
   function note(level, text) {
     try { (log[level] || log.log).call(log, "[QuestCompleter] " + text); }
     catch (_) { try { console.log("[QuestCompleter] " + text); } catch (_) {} }
@@ -77,7 +79,7 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     const priority = {"In progress":0,"Completed":1,"Available":2,"Upcoming":3,"Claimed":4,"Expired":5};
     return Array.from(rows.values()).sort((a,b)=>priority[a.stage]-priority[b.stage]||(Number.isFinite(a.expires)?a.expires:Infinity)-(Number.isFinite(b.expires)?b.expires:Infinity)||a.name.localeCompare(b.name));
   }
-  function scan(force=false) {
+  function scan(force=false, background=false) {
     if (!active) return;
     try {
       const found = locate();
@@ -99,11 +101,14 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
       const key = JSON.stringify([found.name,rows.map(x=>[x.id,x.stage,x.detail,x.name,x.expires])]);
       if (key !== lastKey || force) {
         note("log",found.name+": "+detail);
-        if (source !== found.name || (snapshot.phase !== "Ready" && rows.length)) toast(detail);
+        if (!background && (source !== found.name || (snapshot.phase !== "Ready" && rows.length))) toast(detail);
         if (source === found.name && snapshot.phase === "Ready") {
           const before = new Map(snapshot.rows.map(q=>[q.id,q.stage]));
           const finished = rows.filter(q=>q.stage==="Completed"&&before.get(q.id)==="In progress");
-          if (finished.length) toast(finished.length+" quest(s) completed. Claim rewards in Discord.");
+          if (finished.length) {
+            if (background) for (const q of finished) pendingCompletions.add(q.id);
+            else toast(finished.length+" quest(s) completed. Claim rewards in Discord.");
+          }
         }
         source=found.name;
         set({phase:rows.length?"Ready":"Quest store empty",rows,detail:detail+" · "+found.name});
@@ -119,10 +124,36 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
       delay=30000;
     }
   }
+  function notifyPending() {
+    if (!pendingCompletions.size) return;
+    toast(pendingCompletions.size+" quest(s) completed. Claim rewards in Discord.");
+    pendingCompletions.clear();
+  }
+  function registerBackground() {
+    const generation = ++backgroundGeneration;
+    backgroundState = "Unavailable on this loader";
+    try {
+      if (typeof api.background?.add !== "function") return;
+      const remove = api.background.add("Quest status monitor", () => {
+        if (!active || generation !== backgroundGeneration) return false;
+        const before = lastKey;
+        lastBackgroundAt = Date.now();
+        scan(false,true);
+        set({...snapshot});
+        return before !== lastKey && snapshot.phase === "Ready";
+      }, {timeoutMs:5000});
+      if (typeof remove !== "function") throw new Error("No cleanup callback returned");
+      removeBackground = remove;
+      backgroundState = "Registered; iOS schedules refreshes";
+    } catch (e) {
+      backgroundState = "Registration failed";
+      note("warn","Background registration: "+String(e?.message||e).slice(0,160));
+    }
+  }
   function queue(ms) {
     if (!active) return;
     if (timer!==null) cancel(timer);
-    timer=later(()=>{timer=null;if(!active)return;scan();queue(delay);},ms);
+    timer=later(()=>{timer=null;if(!active)return;scan();notifyPending();queue(delay);},ms);
   }
   function start() {
     if (active) return;
@@ -130,10 +161,13 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     set({phase:"Starting",rows:[],detail:"Waiting for Discord's quest state."});
     note("log","v"+VERSION+" lifecycle start");
     toast("v"+VERSION+" loaded. Open Quests to populate the tracker.");
+    lastBackgroundAt=null;pendingCompletions.clear();registerBackground();
     queue(delay);
   }
   function stop() {
-    active=false;
+    active=false; backgroundGeneration++; pendingCompletions.clear();
+    if (removeBackground) { try { removeBackground(); } catch (e) { note("warn","Background cleanup failed"); } removeBackground=null; }
+    backgroundState="Stopped";lastBackgroundAt=null;
     if(timer!==null){cancel(timer);timer=null;}
     set({phase:"Stopped",rows:[],detail:"Plugin disabled."});
     note("log","Lifecycle stop");
@@ -145,7 +179,8 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     const summary=h(ui.Section,{title:"Diagnostics"},
       h(ui.Row,{label:"Quest Completer v"+VERSION,subLabel:data.phase}),
       h(ui.Row,{label:"Quest state",subLabel:data.detail}),
-      h(ui.ButtonRow,{label:"Refresh",onPress:()=>{scan(true);queue(delay);}}));
+      h(ui.Row,{label:"Background monitoring",subLabel:backgroundState+(lastBackgroundAt?" · Last scan "+new Date(lastBackgroundAt).toLocaleTimeString():"")}),
+      h(ui.ButtonRow,{label:"Refresh",onPress:()=>{scan(true);notifyPending();queue(delay);}}));
     const rows=data.rows.map(q=>h(ui.Row,{key:q.id,label:q.name,subLabel:q.stage+(q.detail?" · "+q.detail:"")}));
     return h(React.Fragment,null,summary,h(ui.Section,{title:"Quests"},...rows));
   }
