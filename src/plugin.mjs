@@ -55,6 +55,23 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     if (typeof input === "string" && input.trim()) return Date.parse(input);
     return NaN;
   }
+  function taskHint(kind) {
+    if (kind === "PLAY_ON_DESKTOP") return "Play the game with the Discord desktop app running.";
+    if (kind === "STREAM_ON_DESKTOP") return "Stream the game from desktop to a friend in a voice channel.";
+    return "";
+  }
+  async function openQuestHome() {
+    if (!active) return;
+    try {
+      // Use Discord's public Quest Home link; only Discord handles enrollment and claims.
+      await api.metro.common.ReactNative.Linking.openURL("https://discord.com/quests/1");
+    } catch (_) {
+      if (active) {
+        note("warn", "Could not open Quest Home");
+        toast("Open Discord Settings > Quest or tap the Quest bar.");
+      }
+    }
+  }
   function rowsFor(list, now) {
     const rows = new Map();
     for (const q of list) {
@@ -73,8 +90,11 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
       const detail = Object.entries(tasks).map(([kind,t]) => {
         const p = progress[kind], raw = typeof p === "number" ? p : p?.value;
         const target = t?.target;
-        if (!Number.isFinite(raw) || !Number.isFinite(target) || target <= 0) return kind.replace(/_/g," ");
-        return kind.replace(/_/g," ") + ": " + Math.max(0,Math.min(raw,target)) + "/" + target;
+        const label = kind.replace(/_/g," ");
+        const counter = Number.isFinite(raw) && Number.isFinite(target) && target > 0
+          ? ": " + Math.max(0, Math.min(raw, target)) + "/" + target : "";
+        const hint = stage === "Available" || stage === "In progress" ? taskHint(kind) : "";
+        return label + counter + (hint ? " · " + hint : "");
       }).join(" · ");
       const name = config.messages?.questName ?? config.messages?.quest_name ?? config.application?.name ?? "Quest";
       rows.set(q.id,{id:q.id,name:typeof name==="string"?name:"Quest",stage,detail,expires});
@@ -150,6 +170,7 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     const summary=h(ui.Section,{title:"Diagnostics"},
       h(ui.Row,{label:"Quest Completer v"+VERSION,subLabel:data.phase}),
       h(ui.Row,{label:"Quest state",subLabel:data.detail}),
+      h(ui.ButtonRow,{label:"Open Discord Quest Home",subLabel:"Accept quests, review requirements or claim earned rewards in Discord.",onPress:openQuestHome}),
       h(ui.ButtonRow,{label:"Refresh",onPress:()=>{scan(true);queue(delay);}}));
     const rows=data.rows.map(q=>h(ui.Row,{key:q.id,label:q.name,subLabel:q.stage+(q.detail?" · "+q.detail:"")}));
     return h(React.Fragment,null,summary,h(ui.Section,{title:"Quests"},...rows));
