@@ -51,11 +51,87 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     }
     return null;
   }
-  async function openQuestHome() {
+  // Nothing here runs from a timer. The only write is a single user-requested enrollment.
+  let account = null, generation = 0, busy = false, cooldown = 0, nextLoad = 0, observedUser;
+  function currentUser() {
+    try { return api.flux.getStore('User',{lazy:false})?.getCurrentUser()?.id; } catch (_) { return undefined; }
+  }
+  const validId = id => typeof id==='string' && /^\d{1,20}$/.test(id);
+  function matches(q,user) {
+    const s=q?.userStatus ?? q?.user_status, owner=s?.userId ?? s?.user_id;
+    const quest=s?.questId ?? s?.quest_id;
+    return (!owner || owner===user) && (!quest || quest===q?.id);
+  }
+  function readAccount(body,user) {
+    if (!Array.isArray(body?.quests) || !Array.isArray(body.excluded_quests)) throw Error('Unsupported account response');
+    const excluded=new Set(body.excluded_quests.map(q=>q?.id));
+    const list=body.quests.filter(q=>validId(q?.id) && matches(q,user));
+    const ids=new Set(list.filter(q=>!excluded.has(q.id)).map(q=>q.id));
+    for (const id of excluded) if (validId(id) && !list.some(q=>q.id===id)) list.push({id});
+    const until=body.quest_enrollment_blocked_until;
+    const blocked=until!==null && !(typeof until==='string' && Date.parse(until)<=Date.now());
+    const baseline=new Map((locate()?.list || []).map(q=>[q?.id,JSON.stringify(describeQuest(q,Date.now()))]));
+    return {user,list,ids,excluded,blocked,baseline,at:Date.now()};
+  }
+  function accountView(store) {
+    const list=new Map(account.list.map(q=>[q.id,q]));
+    for (const q of store?.list || []) {
+      if (!list.has(q?.id) || !matches(q,account.user)) continue;
+      // Prefer a fresh account read until the local store actually changes.
+      if (account.baseline.get(q.id)!==JSON.stringify(describeQuest(q,Date.now())) && (q.userStatus || q.user_status)) list.set(q.id,q);
+    }
+    for (const id of account.excluded) if (list.has(id)) list.set(id,{...list.get(id),isEligible:false});
+    return {list:[...list.values()], name:store?store.name+' + account offers':'Account snapshot (store missing)',ids:account.ids,blocked:account.blocked};
+  }
+  async function accountAction(mode,id,expectedUser) {
+    if (!active || busy) return;
+    const user=currentUser();
+    if (!validId(user) || user!==expectedUser) { toast('Account not confirmed. Reopen settings or use Quest Home.'); return; }
+    if (Date.now()<cooldown) { toast('Please wait before another account request.'); return; }
+    if (mode!=='load' && !validId(id)) return;
+    const run=generation, valid=()=>active && run===generation && currentUser()===user;
+    busy=true;
+    try {
+      const rest=api.metro.common.REST;
+      const res=await rest.get({url:'/quests/@me',retries:0});
+      if (!valid()) return;
+      observedUser=user;
+      account=readAccount(res.body,user);
+      scan(true);
+      if (mode==='load') { cooldown=Date.now()+2000; return; }
+      const q=account.list.find(item=>item.id===id);
+      const row=describeQuest(q,Date.now(),account.ids.has(id),account.blocked);
+      if (account.excluded.has(id) || !row || row.stage!==(mode==='enroll'?'Available':'Ready to claim')) {
+        toast('This action is not confirmed for this account. Check the current Discord quest card.'); return;
+      }
+      if (mode==='claim') { await openQuestHome(id); return; }
+      if (mode!=='enroll') return;
+      const body={location:14}; // THIRD_PARTY_APP, not an impersonated native Quest Home placement.
+      for (const k of ['metadata_sealed','traffic_metadata_sealed']) if (typeof q[k]==='string') body[k]=q[k];
+      const result=await rest.post({url:'/quests/'+id+'/enroll',body,retries:0});
+      if (!valid()) return;
+      const confirmed={...q,userStatus:result.body};
+      const stage=describeQuest(confirmed,Date.now())?.stage;
+      if (matches(confirmed,user) && (stage==='Enrolled' || stage==='In progress')) {
+        account.list=account.list.map(item=>item.id===id?confirmed:item);
+        scan(true); toast('Discord confirmed enrollment. Follow the quest requirements.');
+      } else toast('Enrollment not confirmed. Check Quest Home before trying again.');
+    } catch (e) {
+      if (!valid()) return;
+      const status=e?.status ?? e?.response?.status;
+      if (status===429) {
+        const retry=Number(e?.body?.retry_after ?? e?.response?.body?.retry_after);
+        cooldown=Date.now()+Math.max(60,Number.isFinite(retry)?retry:60)*1000;
+      }
+      const message=status===429?'Discord rate limited this request. Wait; there is no automatic retry.':'Account action unavailable. Check access, region and eligibility in Discord Quest Home.';
+      note('warn',message); toast(message);
+    } finally { if (generation===run) { busy=false; if (mode!=='load') cooldown=Math.max(cooldown,Date.now()+2000); } }
+  }
+  async function openQuestHome(id) {
     if (!active) return;
     try {
-      // Use Discord's public Quest Home link; only Discord handles enrollment and claims.
-      await api.metro.common.ReactNative.Linking.openURL("https://discord.com/quests/1");
+      // The native card, never this plugin, performs any reward claim.
+      await api.metro.common.ReactNative.Linking.openURL("https://discord.com/quests/"+(validId(id)?id:"1"));
     } catch (_) {
       if (active) {
         note("warn", "Could not open Quest Home");
@@ -75,7 +151,10 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
   function scan(force=false) {
     if (!active) return;
     try {
-      const found = locate();
+      const user=currentUser();
+      if (user!==observedUser) { account=null; observedUser=user; lastKey=""; source=""; }
+      const local=locate();
+      const found=account && account.user===user ? accountView(local) : local;
       if (!found) {
         const key = "missing";
         if (force || key !== lastKey) {
@@ -87,7 +166,7 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
         return;
       }
       delay = 15000;
-      const rows = rowsFor(found.list,Date.now());
+      const rows = rowsFor(found.list.filter(q=>!user || matches(q,user)),Date.now(),found.ids,found.blocked);
       const counts = Object.create(null);
       for (const row of rows) counts[row.stage]=(counts[row.stage]||0)+1;
       const detail = `${rows.length} quests · ${counts["Available"]||0} available · ${counts["In progress"]||0} in progress · ${counts["Enrolled"]||0} enrolled · ${counts["Ready to claim"]||0} ready to claim · ${counts["Unknown"]||0} unknown`;
@@ -95,13 +174,13 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
       if (key !== lastKey || force) {
         note("log",found.name+": "+detail);
         if (source !== found.name || (snapshot.phase !== "Ready" && rows.length)) toast(detail);
-        if (source === found.name && snapshot.phase === "Ready") {
+        if (source && snapshot.phase === "Ready") {
           const before = new Map(snapshot.rows.map(q=>[q.id,q.stage]));
           const finished = rows.filter(q=>q.stage==="Ready to claim" && before.has(q.id) && before.get(q.id)!=="Ready to claim");
           if (finished.length) toast(finished.length+" quest(s) ready to claim. Claim rewards in Discord.");
         }
         source=found.name;
-        set({phase:rows.length?"Ready":"Quest store empty",rows,detail:detail+" · "+found.name});
+        set({phase:rows.length?"Ready":"Quest store empty",rows,detail:detail+" · "+found.name+(account?" · Account read "+new Date(account.at).toLocaleTimeString():"")});
         lastKey=key;
       }
     } catch (e) {
@@ -128,7 +207,7 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     queue(delay);
   }
   function stop() {
-    active=false;
+    active=false;generation++;account=null;busy=false;observedUser=undefined;
     if(timer!==null){cancel(timer);timer=null;}
     set({phase:"Stopped",rows:[],detail:"Plugin disabled."});
     note("log","Lifecycle stop");
@@ -136,13 +215,21 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
   function SettingsPanel() {
     const [data,setData]=React.useState(snapshot);
     React.useEffect(()=>{subscribers.add(setData);setData(snapshot);return()=>{subscribers.delete(setData);};},[]);
-    const h=React.createElement, ui=api.ui;
+    const h=React.createElement, ui=api.ui, user=currentUser();
     const summary=h(ui.Section,{title:"Diagnostics"},
       h(ui.Row,{label:"Quest Completer v"+VERSION,subLabel:data.phase}),
       h(ui.Row,{label:"Quest state",subLabel:data.detail}),
       h(ui.ButtonRow,{label:"Open Discord Quest Home",subLabel:"Accept quests, review requirements or claim earned rewards in Discord.",onPress:openQuestHome}),
+      h(ui.Row,{label:"Tracking limits",subLabel:"Region, age and mobile availability vary. This phone cannot verify a desktop session or a voice partner. The native quest card decides eligibility."}),
+      h(ui.ButtonRow,{label:"Load account offers",subLabel:"Read current offers and restrictions from Discord. No enrollment or claim.",onPress:()=>accountAction('load',null,user)}),
       h(ui.ButtonRow,{label:"Refresh",onPress:()=>{scan(true);queue(delay);}}));
-    const rows=data.rows.map(q=>h(ui.Row,{key:q.id,label:q.name,subLabel:q.stage+(q.detail?" · "+q.detail:"")}));
+    const rows=data.rows.flatMap(q=>{
+      const info=h(ui.Row,{key:q.id,label:q.name,subLabel:q.stage+(q.detail?" · "+q.detail:"")});
+      if (!validId(q.id)) return [info];
+      if (q.stage==='Ready to claim') return [info,h(ui.ButtonRow,{key:q.id+':claim',label:'Review claim in Discord',onPress:()=>accountAction('claim',q.id,user)})];
+      if (q.stage==='Available') return [info,h(ui.ButtonRow,{key:q.id+':enroll',label:'Accept quest',subLabel:q.name,onPress:()=>accountAction('enroll',q.id,user)})];
+      return [info];
+    });
     return h(React.Fragment,null,summary,h(ui.Section,{title:"Quests"},...rows));
   }
   function selfTest() {
