@@ -149,3 +149,30 @@ test('claim assist revalidates on tap; it can only navigate and never submits a 
     assert.ok(h.requests.every(([verb])=>verb==='GET'));
   }
 });
+
+test('loaded Metro candidates need quest evidence, not their name or IDs alone', () => {
+  const wrong={quests:[{id:'user',config:{}}]}, valid={id:'real',config,userStatus:null};
+  const broken={id:'broken',config,userStatus:null,get preview(){throw Error('bad getter');}};
+  const actual={getName:()=>'CampaignVault',getQuests:()=>new Map([[1,null],[2,valid],[3,broken],[4,42]])};
+  const x=harness([], 'Quests', {metro:{findByProps:(key,opts)=>{
+    assert.deepEqual(opts,{lazy:false,initialize:false,all:true});
+    return key==='quests'?[wrong]:key==='getQuests'?[actual]:[];
+  }}});
+  x.plugin.start(); x.tick();
+  assert.match(x.plugin.selfTest().detail,/1 quests.*0 available.*1 unknown/);
+  const probe=x.logs.find(l=>l.startsWith('[QuestCompleter] probe '));
+  assert.match(probe,/Quests\(short=true\)\{quests=array\(0,shaped=0\)/);
+  assert.match(probe,/QuestStore\(short=false\)=missing/);
+  assert.match(probe,/CampaignVault\{quests=undefined,getQuests=map\(4,shaped=2\)/);
+  assert.match(probe,/selected=metro.getQuests\[0\]:CampaignVault/);
+  x.tick(); assert.equal(x.logs.filter(l=>l===probe).length,1);
+  panelRows(x.plugin).find(r=>r.label==='Refresh').onPress();
+  assert.equal(x.logs.filter(l=>l===probe).length,2);
+});
+
+test('generic collections and throwing candidate accessors cannot establish a store', () => {
+  const x=harness([], 'Missing', {metro:{findByProps:()=>[{get quests(){throw Error('no');},getQuests:()=>[{id:'1'}]}]}});
+  x.plugin.start(); x.tick();
+  assert.equal(x.plugin.selfTest().ok,false);
+  assert.ok(x.logs.some(l=>l.startsWith('[QuestCompleter] probe ') && l.includes('quests=threw') && l.endsWith('selected=none')));
+});
