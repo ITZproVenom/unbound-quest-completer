@@ -3,7 +3,7 @@ import describeQuest from './quest.mjs';
 export default function createQuestPlugin(api, log, later, cancel, React) {
   "use strict";
   const VERSION = "2.1.0";
-  let active = false, timer = null, delay = 1000, lastKey = "", source = "", lastError = "";
+  let active = false, timer = null, delay = 1000, lastKey = "", source = "";
   let snapshot = {phase:"Stopped", rows:[], detail:"Enable the plugin to begin."};
   const subscribers = new Set();
   function note(level, text) {
@@ -28,28 +28,69 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     }
     return null;
   }
-  function read(store) {
-    if (!store) return null;
-    for (const key of ["getQuests","getAllQuests","quests"]) {
-      try {
-        const raw = typeof store[key] === "function" ? store[key]() : store[key];
-        const list = collection(raw);
-        if (list === null) continue;
-        if (list.length && !list.some(q => q && typeof q.id === "string")) continue;
-        return list;
-      } catch (_) {}
+  const keys = ['quests','getQuests','getAllQuests','questsById'];
+  let previousProbe = '';
+  function locate(force=false) {
+    const trace=[], seen=new Set(), options={lazy:false,initialize:false};
+    let chosen=null, fallback=null;
+    function inspect(store,name,named) {
+      if (!store) { trace.push(name+'=missing'); return; }
+      if (seen.has(store)) { trace.push(name+'=already inspected'); return; }
+      seen.add(store);
+      const attempts=[];
+      for (const key of keys) {
+        try {
+          const member=store[key];
+          const raw=typeof member==='function' && key.startsWith('get') ? member.call(store) : member;
+          const list=collection(raw);
+          if (!list) { attempts.push(key+'='+(raw===null?'null':typeof raw)); continue; }
+          const records=[], shaped=[];
+          for (const q of list) {
+            try {
+              if (!q || typeof q!=='object' || typeof q.id!=='string') continue;
+              const c=q.config;
+              const shape=c && typeof c==='object' && (c.taskConfigV2 || c.task_config_v2 || c.taskConfig || c.task_config || c.messages?.questName || c.messages?.quest_name);
+              if (named || shape) records.push(q);
+              if (shape) shaped.push(q);
+            } catch (_) {}
+          }
+          const kind=Array.isArray(raw)?'array':raw instanceof Map?'map':'collection';
+          attempts.push(key+'='+kind+'('+list.length+',shaped='+shaped.length+')');
+          if (shaped.length) { chosen={list:records,name}; break; }
+          if (named && (!list.length || records.length) && (!fallback || records.length>fallback.list.length)) fallback={list:records,name};
+        } catch (_) { attempts.push(key+'=threw'); }
+      }
+      trace.push(name+'{'+attempts.join(',')+'}');
     }
-    return null;
-  }
-  function locate() {
-    for (const name of ["Quests","Quest","QuestsStore","QuestStore"]) {
-      try {
-        const store = api.flux.getStore(name, {lazy:false,short:!name.endsWith("Store")});
-        const list = read(store);
-        if (list !== null) return {list, name};
-      } catch (e) { lastError = String(e?.message || e).slice(0,160); }
+    for (const [name,short] of [['Quests',true],['Quest',true],['QuestsStore',false],['QuestStore',false],['Quests',false],['Quest',false]]) {
+      const label=name+'(short='+short+')';
+      try { inspect(api.flux.getStore(name,{...options,short}),label,true); }
+      catch (_) { trace.push(label+'=threw'); }
+      if (chosen) break;
     }
-    return null;
+    if (!chosen) {
+      if (typeof api.metro?.findByProps!=='function') trace.push('metro.findByProps=unavailable');
+      else for (const prop of keys) {
+        const label='metro.'+prop;
+        try {
+          const stores=api.metro.findByProps(prop,{...options,all:true});
+          const candidates=Array.isArray(stores)?stores:stores?[stores]:[];
+          trace.push(label+'='+candidates.length);
+          for (const [i,store] of candidates.entries()) {
+            let name='';
+            try { const n=store?.getName?.(); if (typeof n==='string') name=':'+n.replace(/[^a-zA-Z0-9_$-]/g,'').slice(0,64); } catch (_) {}
+            inspect(store,label+'['+i+']'+name,false);
+            if (chosen) break;
+          }
+        } catch (_) { trace.push(label+'=threw'); }
+        if (chosen) break;
+      }
+    }
+    const result=chosen || fallback;
+    const line='probe '+trace.join('; ')+'; selected='+(result?.name || 'none');
+    if (force || previousProbe!==line) note('log',line);
+    previousProbe=line;
+    return result;
   }
   // Nothing here runs from a timer. The only write is a single user-requested enrollment.
   let account = null, generation = 0, busy = false, cooldown = 0, nextLoad = 0, observedUser;
@@ -58,9 +99,14 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
   }
   const validId = id => typeof id==='string' && /^\d{1,20}$/.test(id);
   function matches(q,user) {
+    try {
     const s=q?.userStatus ?? q?.user_status, owner=s?.userId ?? s?.user_id;
     const quest=s?.questId ?? s?.quest_id;
     return (!owner || owner===user) && (!quest || quest===q?.id);
+    } catch (_) { return false; }
+  }
+  function rowFor(q,now,offered,blocked) {
+    try { return describeQuest(q,now,offered,blocked); } catch (_) { return null; }
   }
   function readAccount(body,user) {
     if (!Array.isArray(body?.quests) || !Array.isArray(body.excluded_quests)) throw Error('Unsupported account response');
@@ -70,7 +116,7 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     for (const id of excluded) if (validId(id) && !list.some(q=>q.id===id)) list.push({id});
     const until=body.quest_enrollment_blocked_until;
     const blocked=until!==null && !(typeof until==='string' && Date.parse(until)<=Date.now());
-    const baseline=new Map((locate()?.list || []).map(q=>[q?.id,JSON.stringify(describeQuest(q,Date.now()))]));
+    const baseline=new Map((locate()?.list || []).map(q=>[q?.id,JSON.stringify(rowFor(q,Date.now()))]));
     return {user,list,ids,excluded,blocked,baseline,at:Date.now()};
   }
   function accountView(store) {
@@ -78,7 +124,7 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     for (const q of store?.list || []) {
       if (!list.has(q?.id) || !matches(q,account.user)) continue;
       // Prefer a fresh account read until the local store actually changes.
-      if (account.baseline.get(q.id)!==JSON.stringify(describeQuest(q,Date.now())) && (q.userStatus || q.user_status)) list.set(q.id,q);
+      if (account.baseline.get(q.id)!==JSON.stringify(rowFor(q,Date.now())) && (q.userStatus || q.user_status)) list.set(q.id,q);
     }
     for (const id of account.excluded) if (list.has(id)) list.set(id,{...list.get(id),isEligible:false});
     return {list:[...list.values()], name:store?store.name+' + account offers':'Account snapshot (store missing)',ids:account.ids,blocked:account.blocked};
@@ -142,7 +188,7 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
   function rowsFor(list, now, offered, blocked) {
     const unique = new Map();
     for (const q of list) {
-      const row = describeQuest(q,now,offered?.has(q?.id),blocked);
+      const row = rowFor(q,now,offered?.has(q?.id),blocked);
       if (row) unique.set(row.id,row);
     }
     const order=['Ready to claim','In progress','Enrolled','Available','Requirements met','Unknown','Upcoming','Not eligible','Enrollment paused','Claimed','Expired'];
@@ -153,12 +199,12 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     try {
       const user=currentUser();
       if (user!==observedUser) { account=null; observedUser=user; lastKey=""; source=""; }
-      const local=locate();
+      const local=locate(force);
       const found=account && account.user===user ? accountView(local) : local;
       if (!found) {
         const key = "missing";
         if (force || key !== lastKey) {
-          note("warn","Quest store not found; open Discord Quests. "+lastError);
+          note("warn","Quest store not found; open Discord Quests and tap Refresh.");
           set({phase:"Waiting for Quest store",rows:[],detail:"Open Discord's Quests page, then tap Refresh."});
           lastKey = key;
         }
@@ -200,7 +246,7 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
   }
   function start() {
     if (active) return;
-    active=true;delay=1000;lastKey="";source="";lastError="";
+    active=true;delay=1000;lastKey="";source="";previousProbe="";
     set({phase:"Starting",rows:[],detail:"Waiting for Discord's quest state."});
     note("log","v"+VERSION+" lifecycle start");
     toast("v"+VERSION+" loaded. Open Quests to populate the tracker.");
