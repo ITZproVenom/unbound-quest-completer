@@ -1,202 +1,112 @@
 'use strict';
+const api = require('@unbound-app/api');
 
-var api = require('@unbound-app/api');
-
+const { flux, toasts } = api;
 const LOG = '[QuestCompleter]';
-let timer = null;
-let running = false;
-let booted = false;
-let lastToastAt = 0;
-function log(msg) {
+let session = null;
+function log(message, error) {
+    const sink = typeof logger !== 'undefined' ? logger : (api.logger || console);
     try {
-        api.logger.log(LOG + ' ' + msg);
-    }
-    catch {
-        /* noop */
-    }
+        if (error) sink.warn(LOG + ' ' + message + ': ' + (error.message || String(error)));
+        else sink.log(LOG + ' ' + message);
+    } catch (_) {}
 }
-function logErr(msg, err) {
+function say(state, message) {
+    if (session !== state || state.lastMessage === message) return;
+    state.lastMessage = message;
+    log(message);
     try {
-        api.logger.warn(LOG + ' ' + msg + ': ' + (err?.message ?? String(err)));
-    }
-    catch {
-        /* noop */
-    }
+        const show = toasts && (toasts.show || toasts.toast);
+        if (typeof show === 'function') show.call(toasts, { title: 'Quest Completer', content: message, duration: 6000 });
+        else log('Toast API unavailable');
+    } catch (error) { log('Toast failed', error); }
 }
-/** Visible toast so we get real feedback instead of guessing. */
-function say(title, content, throttleMs = 0) {
-    try {
-        const now = Date.now();
-        if (throttleMs && now - lastToastAt < throttleMs)
-            return;
-        lastToastAt = now;
-        api.toasts.toast({ title, content, duration: 6000 });
+function getStore() {
+    for (const name of ['Quest', 'Quests']) {
+        try {
+            const store = flux.getStore(name, { lazy: false });
+            if (store && (store.quests != null || typeof store.getQuests === 'function')) return store;
+        } catch (_) {}
     }
-    catch {
-        /* noop */
-    }
-    log(title + (content ? ' | ' + content : ''));
-}
-const TARGETED_CONTENT = {
-    QUEST_HOME_MOBILE: 1,
-};
-function questName(q) {
-    return q.config?.messages?.questName?.trim() || q.id;
-}
-function eligible(q) {
-    if (!q?.id)
-        return false;
-    if (q.preview)
-        return false;
-    if (q.userStatus?.enrolledAt)
-        return false;
-    const now = Date.now();
-    if (q.config?.expiresAt && new Date(q.config.expiresAt).getTime() <= now)
-        return false;
-    if (q.config?.startsAt && new Date(q.config.startsAt).getTime() > now)
-        return false;
-    return true;
-}
-function questStore() {
-    try {
-        return api.flux.getStore('Quest', { lazy: false });
-    }
-    catch (e) {
-        logErr('getStore("Quest") failed', e);
-        return undefined;
-    }
+    return null;
 }
 function readQuests(store) {
-    if (!store)
-        return [];
-    const out = [];
+    if (!store) return [];
+    const data = typeof store.getQuests === 'function' ? store.getQuests() : store.quests;
+    const list = Array.isArray(data) ? data : data instanceof Map ? Array.from(data.values()) :
+        data && typeof data === 'object' ? Object.values(data) : [];
+    return list.filter(q => q && typeof q.id === 'string');
+}
+function eligible(q) {
+    const now = Date.now();
+    return !q.preview && !q.userStatus?.enrolledAt && !q.userStatus?.completedAt &&
+        !q.userStatus?.claimedAt && (!q.config?.expiresAt || Date.parse(q.config.expiresAt) > now) &&
+        (!q.config?.startsAt || Date.parse(q.config.startsAt) <= now);
+}
+function schedule(state, delay) {
+    if (session !== state) return;
+    state.timer = setTimeout(() => { state.timer = null; void cycle(state); }, delay);
+}
+async function cycle(state) {
+    if (session !== state) return;
     try {
-        if (store.quests instanceof Map) {
-            for (const q of store.quests.values())
-                if (q)
-                    out.push(q);
+        const store = getStore();
+        if (!store) {
+            say(state, 'Quest store unavailable. Open Discord Quests and check again.');
+            return;
         }
-        else if (Array.isArray(store.quests)) {
-            for (const q of store.quests)
-                if (q)
-                    out.push(q);
+        const quests = readQuests(store);
+        const now = Date.now();
+        let confirmed = 0;
+        for (const [id, at] of state.pending) {
+            const q = quests.find(item => item.id === id);
+            if (q?.userStatus?.enrolledAt) { confirmed++; state.pending.delete(id); }
+            else if (now - at >= 120000) state.pending.delete(id);
         }
-        else if (store.quests && typeof store.quests === 'object') {
-            for (const k of Object.keys(store.quests)) {
-                const q = store.quests[k];
-                if (q && typeof q === 'object')
-                    out.push(q);
+        if (confirmed) say(state, 'Discord confirmed enrollment for ' + confirmed + ' quest(s).');
+        const available = quests.filter(q => eligible(q) && !state.pending.has(q.id));
+        if (!available.length) {
+            if (!confirmed) say(state, state.pending.size ? 'Waiting for Discord to confirm enrollment.' :
+                'No new enrollable quests (' + quests.length + ' total).');
+            return;
+        }
+        let requested = 0;
+        for (let i = 0; i < Math.min(available.length, 10); i++) {
+            if (session !== state) return;
+            const q = available[i];
+            state.pending.set(q.id, Date.now());
+            try {
+                await flux.dispatch({ type: 'QUESTS_ENROLL_BEGIN', payload: {
+                    questId: q.id, questContent: 1, questContentCTA: 'quest_tile',
+                    sourceQuestContent: 1, questContentPosition: i, questContentRowIndex: Math.floor(i / 3)
+                } });
+                if (session !== state) return;
+                requested++;
+            } catch (error) {
+                if (session !== state) return;
+                log('Enrollment request failed for ' + q.id, error);
             }
         }
+        if (session === state) say(state, requested ? 'Requested enrollment for ' + requested +
+            ' quest(s); awaiting confirmation.' : 'Enrollment requests failed; see plugin log.');
+    } catch (error) {
+        if (session === state) { log('Quest scan failed', error); say(state, 'Quest scan failed; see plugin log.'); }
+    } finally {
+        schedule(state, 30000);
     }
-    catch (e) {
-        logErr('readQuests failed', e);
-    }
-    return out;
-}
-async function fetchQuests() {
-    try {
-        await api.flux.dispatch({ type: 'QUESTS_FETCH_CURRENT_QUESTS_BEGIN', payload: {} });
-        log('dispatched QUESTS_FETCH_CURRENT_QUESTS_BEGIN');
-    }
-    catch (e) {
-        logErr('fetch dispatch failed', e);
-    }
-}
-async function enroll(q, index) {
-    const payload = {
-        questId: q.id,
-        questContent: TARGETED_CONTENT.QUEST_HOME_MOBILE,
-        questContentCTA: 'quest_tile',
-        sourceQuestContent: TARGETED_CONTENT.QUEST_HOME_MOBILE,
-        questContentPosition: index,
-        questContentRowIndex: Math.floor(index / 3),
-    };
-    try {
-        await api.flux.dispatch({ type: 'QUESTS_ENROLL_BEGIN', payload });
-        log('enrolled ' + questName(q) + ' (' + q.id + ')');
-        return true;
-    }
-    catch (e) {
-        logErr('enroll failed for ' + questName(q), e);
-        return false;
-    }
-}
-async function cycle() {
-    if (running)
-        return;
-    running = true;
-    try {
-        const store = questStore();
-        if (!store) {
-            say('Quest Completer', 'No Quest store found', 20000);
-            return;
-        }
-        await fetchQuests();
-        await new Promise(r => setTimeout(r, 1500));
-        const store2 = questStore();
-        const quests = readQuests(store2);
-        log('quests in store: ' + quests.length);
-        const pending = quests.filter(eligible);
-        if (!pending.length) {
-            say('Quest Completer', 'No enrollable quests (' + quests.length + ' total)', 60000);
-            return;
-        }
-        say('Quest Completer', 'Found ' + pending.length + ' quests to enroll');
-        let ok = 0;
-        for (let i = 0; i < pending.length && i < 10; i++) {
-            if (await enroll(pending[i], i))
-                ok++;
-            await new Promise(r => setTimeout(r, 800));
-        }
-        say('Quest Completer', 'Enrolled in ' + ok + '/' + Math.min(pending.length, 10) + ' quests');
-    }
-    catch (e) {
-        logErr('cycle failed', e);
-        say('Quest Completer', 'Error: ' + (e?.message ?? String(e)), 20000);
-    }
-    finally {
-        running = false;
-    }
-}
-function boot() {
-    if (booted) {
-        log('already booted, ignoring duplicate boot');
-        return;
-    }
-    booted = true;
-    say('Quest Completer', 'Loaded v1.1.0', 0);
-    cycle();
-    timer = setInterval(cycle, 30000);
 }
 function start() {
-    try {
-        boot();
-    }
-    catch (e) {
-        logErr('start failed', e);
-        say('Quest Completer', 'start failed: ' + (e?.message ?? String(e)));
-    }
-    return Promise.resolve();
+    if (session) return;
+    const state = { timer: null, pending: new Map(), lastMessage: '' };
+    session = state;
+    say(state, 'Loaded v1.1.1. Open Discord Quests to refresh available quests.');
+    schedule(state, 1000);
 }
 function stop() {
-    try {
-        if (timer)
-            clearInterval(timer);
-        timer = null;
-        log('stopped');
-    }
-    catch {
-        /* noop */
-    }
-    return Promise.resolve();
-}
-// Run immediately too, in case the loader does not call start().
-try {
-    boot();
-}
-catch (e) {
-    logErr('boot failed', e);
+    const state = session;
+    session = null;
+    if (state && state.timer !== null) clearTimeout(state.timer);
+    if (state) state.pending.clear();
 }
 
 exports.start = start;
