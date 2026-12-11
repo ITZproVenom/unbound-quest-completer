@@ -8,7 +8,11 @@ In Unbound → Plugins → Install from URL, use:
 
 https://itzprovenom.github.io/unbound-quest-completer/manifest.json
 
-Enable the plugin and open Discord's Quests page. Look for the v2.0.0 startup toast. Open the plugin gear for diagnostics and the quest list. Tap Refresh to rescan the local store. Logs contain the prefix [QuestCompleter]. If you see Waiting for Quest store, open the native quest page and retry. A real device is needed to verify private store names and UI compatibility.
+Enable the plugin and open Discord's Quests page. Look for the v2.1.0 startup toast. Open the plugin gear for diagnostics and the quest list. Tap Refresh to rescan the local store. Logs contain the prefix [QuestCompleter]. If you see Waiting for Quest store, open the native quest page and retry. A real device is needed to verify private store names and UI compatibility.
+
+## Background monitoring
+
+The plugin registers a scoped Unbound background job when available. It scans Discord's existing local quest state, including game quests, during OS-granted refresh windows. It does not independently fetch server state, launch games, simulate activity, or guarantee execution after force-quit. Real completions observed in background are queued for a foreground toast during the next timer scan or manual refresh. The diagnostics panel reports registration and last scan. Older loaders continue foreground scans.
 
 ## Build and tests
 
