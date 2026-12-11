@@ -107,3 +107,45 @@ test('claimability requires a real completion timestamp, explicit unclaimed stat
   assert.equal(state({...full,completedAt:past},{rewardsExpireAt:null}),'Ready to claim');
   assert.equal(state({...full,completedAt:past,claimedAt:past}),'Claimed');
 });
+
+function actionHarness(status, options={}) {
+  const id='1122334455', user='987654321', requests=[], urls=[];
+  const quest={id,config,user_status:status};
+  const body={quests:[quest],excluded_quests:[],quest_enrollment_blocked_until:null};
+  const rest={get:async r=>{requests.push(['GET',r.url]);return {body};},post:async r=>{requests.push(['POST',r.url,r.body.location]);return {body:{user_id:user,enrolled_at:past}};}};
+  const x=harness([], 'Missing', {flux:{getStore:n=>n==='User'?{getCurrentUser:()=>({id:user})}:undefined},metro:{common:{REST:rest,ReactNative:{Linking:{openURL:async url=>urls.push(url)}}}}});
+  x.plugin.start(); x.tick();
+  const button=name=>panelRows(x.plugin).find(r=>r.label===name);
+  return {button,urls,requests,quest,body,id,x};
+}
+
+test('one user tap enrolls one verified current offer and waits for the returned status', async () => {
+  const h=actionHarness(null);
+  await h.button('Load account offers').onPress();
+  assert.deepEqual(h.requests,[['GET','/quests/@me']]);
+  await h.button('Accept quest').onPress();
+  assert.deepEqual(h.requests,[['GET','/quests/@me'],['GET','/quests/@me'],['POST',`/quests/${h.id}/enroll`,14]]);
+  assert.match(h.button('Quest '+h.id).subLabel,/^Enrolled/);
+  assert.equal(h.button('Accept quest'),undefined);
+});
+
+test('excluded or restricted offers cannot be enrolled from a stale button', async () => {
+  for (const restriction of ['excluded','blocked']) {
+    const h=actionHarness(null);
+    await h.button('Load account offers').onPress(); const button=h.button('Accept quest');
+    if (restriction==='excluded') h.body.excluded_quests=[{id:h.id}];
+    else h.body.quest_enrollment_blocked_until=future;
+    await button.onPress(); assert.ok(h.requests.every(([verb])=>verb==='GET'));
+  }
+});
+
+test('claim assist revalidates on tap; it can only navigate and never submits a claim', async () => {
+  for (const stale of [true,false]) {
+    const h=actionHarness({completed_at:past,claimed_at:null});
+    await h.button('Load account offers').onPress(); const button=h.button('Review claim in Discord');
+    if (stale) h.quest.user_status={enrolled_at:past,progress:{PLAY_ON_DESKTOP:{value:60}}};
+    await button.onPress();
+    assert.deepEqual(h.urls,stale?[]:[`https://discord.com/quests/${h.id}`]);
+    assert.ok(h.requests.every(([verb])=>verb==='GET'));
+  }
+});

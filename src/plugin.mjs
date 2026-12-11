@@ -87,7 +87,7 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
     if (!active || busy) return;
     const user=currentUser();
     if (!validId(user) || user!==expectedUser) { toast('Account not confirmed. Reopen settings or use Quest Home.'); return; }
-    if (Date.now()<cooldown) { toast('Please wait before another account request.'); return; }
+    if (Date.now()<cooldown || (mode==='load' && Date.now()<nextLoad)) { toast('Please wait before another account request.'); return; }
     if (mode!=='load' && !validId(id)) return;
     const run=generation, valid=()=>active && run===generation && currentUser()===user;
     busy=true;
@@ -98,7 +98,7 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
       observedUser=user;
       account=readAccount(res.body,user);
       scan(true);
-      if (mode==='load') { cooldown=Date.now()+2000; return; }
+      if (mode==='load') { nextLoad=Date.now()+2000; return; }
       const q=account.list.find(item=>item.id===id);
       const row=describeQuest(q,Date.now(),account.ids.has(id),account.blocked);
       if (account.excluded.has(id) || !row || row.stage!==(mode==='enroll'?'Available':'Ready to claim')) {
@@ -230,7 +230,8 @@ export default function createQuestPlugin(api, log, later, cancel, React) {
       if (q.stage==='Available') return [info,h(ui.ButtonRow,{key:q.id+':enroll',label:'Accept quest',subLabel:q.name,onPress:()=>accountAction('enroll',q.id,user)})];
       return [info];
     });
-    return h(React.Fragment,null,summary,h(ui.Section,{title:"Quests"},...rows));
+    const Scroll = api.metro?.common?.ReactNative?.ScrollView;
+    return h(Scroll || React.Fragment,Scroll?{contentContainerStyle:{paddingBottom:24}}:null,summary,h(ui.Section,{title:"Quests"},...rows));
   }
   function selfTest() {
     if (!active) return {ok:false,detail:"Plugin is not running"};

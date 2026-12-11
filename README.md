@@ -1,30 +1,15 @@
-# Quest Completer v2
+# Quest Completer 2.1
 
-A fresh Unbound quest status and diagnostics plugin. It uses Discord's existing quest store and reports actual availability, enrollment, progress, completion and claims. Complete requirements and claim rewards in Discord; it does not simulate task activity or make reward requests.
+An Unbound quest companion. It reports Discord's quest state and helps you participate; it does not create activity, report progress or redeem rewards for you. Discord's [Platform Manipulation Policy](https://discord.com/safety/platform-manipulation-policy-explainer) prohibits simulated Quest completion. The v1.x attempts are history, not a fallback. See [Discord's Quests FAQ](https://support.discord.com/hc/en-us/articles/22225719947543-Discord-Quests-FAQ) for genuine requirements.
 
-## Install
+## On your phone
 
-In Unbound → Plugins → Install from URL, use:
+1. In Unbound > Plugins > Install from URL, enter https://itzprovenom.github.io/unbound-quest-completer/manifest.json and enable it. Look for the `v2.1.0 loaded` toast or `[QuestCompleter] v2.1.0 lifecycle start` in logs. Open the plugin gear.
+2. Open Discord Quest Home to populate the store. Local scans run every 15 seconds when available; Refresh rescans immediately. Tap Load account offers for a fresh account-specific snapshot through Discord's signed-in client. A snapshot does not poll the server; use Load account offers again if the store is missing. Unknown means there is insufficient evidence, not that you can enroll.
+3. Tap Accept quest on an available offer. The plugin rechecks the account, current offer, exclusions and enrollment restriction before sending one enrollment request. It only reports enrollment as confirmed when Discord returns an enrolled status. If the client API is unavailable, use Settings > Quest or the Quest bar. Region, age, deadlines and account eligibility can restrict offers.
+4. Follow the native card on a supported device. Desktop play requires the desktop client; desktop streaming needs a friend in voice. Use the designated player for video. A linked-game achievement can take up to 36 hours to be reported. The phone cannot determine whether another device is running Discord or a voice partner is present.
+5. Compare the native counter with the plugin. A local transition to Ready to claim produces a toast. Filling a counter alone is not proof. Review claim in Discord rechecks the account for a completed, explicitly unclaimed quest within its claim period, then opens its card; tap the native Claim Reward button yourself. If iOS opens Safari instead, use the Quest bar. A stale card, no eligible campaign or a changed private store is not proof of earned credit.
 
-https://itzprovenom.github.io/unbound-quest-completer/manifest.json
+## Build and delivery
 
-Enable the plugin. Look for the v2.1.0 startup toast or `[QuestCompleter] v2.1.0 lifecycle start` in the logs. In the plugin gear, tap **Open Discord Quest Home**. If iOS opens Safari or the link cannot be opened, use Discord Settings > Quest or the Quest bar instead. Select and accept an eligible quest in Discord. The button itself does not enroll the account.
-
-For a desktop play quest, sign into the same account in the Discord desktop app and actually play the named game for the required time. For a desktop stream quest, stream the game to a friend in voice. Other campaigns can have different requirements; follow the native quest card. A Rich Presence badge is not a progress receipt. See [Discord's Quests FAQ](https://support.discord.com/hc/en-us/articles/22225719947543-Discord-Quests-FAQ).
-
-Verify progress on the native card first. Tap Refresh in the plugin gear to compare the cached counter. A finished quest should show Claim Reward in Discord; use that button and reopen the card to verify the claim. If the plugin says Waiting for Quest store while the native card works, that is a tracker compatibility problem, not a failed claim. Open Quest Home and retry Refresh. No iPhone runtime or reward verification is performed by the Node tests.
-
-## Build and tests
-
-Requires Node 20 or newer. No external dependencies.
-
-```sh
-npm run build
-npm run check
-```
-
-The build emits a self-contained expression at index.js and dist/bundle.js, matching Unbound's scoped expression evaluator. No CommonJS imports, Metro searches at module evaluation, or direct network requests. The previous author's placeholder Discord ID remains until a verified public author ID is supplied.
-
-## Verify a deployment
-
-This repository's Pages configuration publishes the root of `main`. The URL installer resolves `manifest.main` relative to the manifest URL; it does not install `dist/bundle.js` just because that file exists. Run `node scripts/verify-pages.mjs` from a checkout of the release after merge and Pages deployment. It fetches both the manifest and its resolved entry, prints the served version and SHA-256, and fails if they differ from the checkout. A PR alone does not update Pages. An optional manifest URL argument can verify a commit-pinned preview before merge.
+Node 20+, no npm dependencies. Run `npm run build` and `npm run check`. Both `index.js` and `dist/bundle.js` are generated expressions; the URL installer resolves the manifest's `main` to `index.js`. Pages publishes `/` on `main` after merge. From the released checkout, run `node scripts/verify-pages.mjs` to fetch the live manifest and entry and compare their contents. An optional manifest URL argument verifies a preview. Node tests do not exercise iOS, real enrollment or reward redemption. The original author ID remains a placeholder.
